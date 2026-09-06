@@ -1,0 +1,40 @@
+[Unit]
+Description=aih-relay — public relay for NAT'd aih servers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Terminating TLS here needs the privileged port and somewhere to keep the
+# certificates: losing the cache re-issues, and Let's Encrypt rate-limits
+# duplicates at 5/week. Behind a reverse proxy instead, drop both and use
+# --listen 127.0.0.1:8787 (see Caddyfile).
+# HTTP/3 on UDP 443 is on by default (--disable-h3 to turn it off), so this
+# needs a UDP hole in *both* firewalls, and the local insert must land above the
+# provider's catch-all REJECT — see README.md, the trap is the same
+# one TCP 443 had:
+#   iptables -I INPUT 5 -p udp --dport 443 -j ACCEPT && netfilter-persistent save
+# Nothing breaks if the hole is missing: the listener hears nothing and Alt-Svc
+# is withheld until the socket binds, so no client is sent where it cannot go.
+ExecStart=/usr/local/bin/aih-relay --acme-domain relay.example.com --acme-contact mailto:you@example.com
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# /stats and /v1/stats need a key, and an argument is visible in `ps` to every
+# user on the box — so `systemctl edit aih-relay` and add
+#   Environment=AIH_STATS_KEY=<key>
+# The page's token is sha256("aih-stats-v1" + key); see docs/relay-protocol.md.
+# Under StateDirectory: stats.json (counters and client addresses, 0600, pruned
+# to --ip-retention-days) and blocked.txt (one CIDR per line, re-read every 30s).
+StateDirectory=aih-relay
+Restart=always
+RestartSec=2
+# Tunnels live only in memory, so a restart just makes every herd reconnect.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

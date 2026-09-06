@@ -1,0 +1,42 @@
+[package]
+name = "aih-ohttp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/aiherd-dev/aih-relay"
+description = "OHTTP (RFC 9458, mode_psk) key schedule, records, and encapsulation shared by aih and aih-relay"
+
+[dependencies]
+hpke = { version = "0.14", default-features = false, features = ["alloc", "x25519", "aes", "getrandom"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+hkdf = "0.12"
+sha2 = "0.10"
+# RustCrypto aes-gcm runtime-detects AES-NI / ARMv8-CE; every device the
+# clients target has the silicon, so the hardware path is the only real path.
+aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
+# RFC 9292, the inner encoding OHTTP seals. Pure Rust (thiserror only),
+# so it crosses to iOS and Android as cleanly as the rest of this crate.
+bhttp = "0.8"
+# 0.4 because that is what `hpke` already pulls: one version, and on wasm
+# the `wasm_js` feature alone picks the browser backend — no rustflag.
+getrandom = "0.4"
+
+# seedsign only (below) — kept out of the lib so nothing JSON rides into the
+# wasm or the FFI; clients parse seed.json with their platform's own parser.
+serde_json = { version = "1", optional = true }
+
+# The browser build (ohttpwasm): crypto.getRandomValues for the RNG, and a
+# clock, because std's SystemTime panics on wasm32-unknown-unknown.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+seedsign = ["dep:serde_json"]
+
+[[bin]]
+name = "seedsign"
+required-features = ["seedsign"]

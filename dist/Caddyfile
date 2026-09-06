@@ -1,0 +1,14 @@
+# Alternative TLS termination for aih-relay. Caddy fetches and renews
+# certificates; run the relay without --acme-domain for this setup.
+#
+#   caddy run --config dist/Caddyfile
+#
+# Replace the hostname. Point its A/AAAA record at this machine first, or the
+# ACME challenge fails and Caddy retries in a loop.
+relay.example.com {
+	reverse_proxy 127.0.0.1:8787 {
+		# The dashboard's live channel is SSE (/api/processes). Without this
+		# Caddy buffers the response and the page looks frozen with no error.
+		flush_interval -1
+	}
+}

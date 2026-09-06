@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>aih-relay stats</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.5.0/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #fbfbfa; --fg: #1c1b19; --dim: #6b6862; --line: #dcd8d0;
+    --card: #ffffff; --in: #2f6f9f; --out: #b8622b; --alt: #4f7d4a; --warn: #a33;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16150f; --fg: #ebe6dc; --dim: #98938a; --line: #302e26;
+      --card: #1e1c16; --in: #6fb0e0; --out: #e79a5f; --alt: #8fc487; --warn: #e08080;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 1.5rem; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 1.1rem; margin: 0 0 .25rem; font-weight: 600; }
+  h2 { font-size: .8rem; margin: 2rem 0 .5rem; font-weight: 600;
+       text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+  .sub { color: var(--dim); font-size: .8rem; margin-bottom: 1.5rem; }
+  .tiles { display: flex; flex-wrap: wrap; gap: .75rem; }
+  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 6px;
+          padding: .6rem .9rem; min-width: 8.5rem; }
+  .tile .n { font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+  .tile .l { color: var(--dim); font-size: .72rem; text-transform: uppercase;
+             letter-spacing: .05em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 6px;
+          padding: .75rem; }
+  .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr)); }
+  .wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .82rem; }
+  th, td { text-align: right; padding: .35rem .55rem; white-space: nowrap;
+           border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 600; font-size: .72rem;
+       text-transform: uppercase; letter-spacing: .04em; }
+  th:first-child, td:first-child { text-align: left; }
+  td.mono, th.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  tr:hover td { background: color-mix(in srgb, var(--fg) 5%, transparent); }
+  .blocked { color: var(--warn); font-weight: 600; }
+  .note { color: var(--dim); font-size: .76rem; margin: .5rem 0 0; max-width: 46rem; }
+  .cidr { cursor: pointer; border: 0; background: none; color: var(--dim);
+          font: inherit; font-family: ui-monospace, Menlo, monospace; padding: 0; }
+  .cidr:hover { color: var(--fg); text-decoration: underline; }
+  .empty { color: var(--dim); padding: 1rem 0; }
+  .none { display: flex; flex-direction: column; align-items: center;
+          justify-content: center; height: 160px; gap: .4rem; text-align: center; }
+  .none b { font-size: .82rem; font-weight: 600; }
+  .none span { color: var(--dim); font-size: .76rem; max-width: 22rem; }
+  .kind { font-weight: 600; }
+  .h3 { color: var(--alt); font-weight: 600; }
+  .h2 { color: var(--dim); }
+  .ok { color: var(--alt); }
+  .bad { color: var(--warn); font-weight: 600; }
+  .zero { color: var(--dim); }
+  code { font-family: ui-monospace, Menlo, monospace;
+         background: color-mix(in srgb, var(--fg) 8%, transparent);
+         padding: .05rem .3rem; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>aih-relay stats</h1>
+<div class="sub" id="sub"></div>
+
+<div class="tiles" id="tiles"></div>
+
+<h2>Over the last week</h2>
+<div class="grid">
+  <div class="card"><canvas id="bytes" height="160"></canvas></div>
+  <div class="card"><canvas id="clients" height="160"></canvas></div>
+  <div class="card"><canvas id="lat" height="160"></canvas></div>
+  <div class="card"><canvas id="dist" height="160"></canvas></div>
+</div>
+<p class="note" id="alphanote"></p>
+
+<h2>Herds</h2>
+<div class="wrap"><table id="herds"></table></div>
+
+<h2>Addresses</h2>
+<div class="wrap"><table id="ips"></table></div>
+<p class="note" id="ipnote"></p>
+
+<h2>Events</h2>
+<div class="wrap"><table id="events"></table></div>
+<p class="note" id="evnote"></p>
+
+<h2>Blocked</h2>
+<div id="blocked"></div>
+
+<script>
+const D = __DATA__;
+
+const fmt = new Intl.NumberFormat();
+function bytes(n) {
+  const u = ['B', 'kB', 'MB', 'GB', 'TB', 'PB'];
+  let i = 0;
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 2 : 1)) + ' ' + u[i];
+}
+function dur(s) {
+  if (!s) return '—';
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return d + 'd ' + h + 'h';
+  if (h) return h + 'h ' + m + 'm';
+  return m + 'm';
+}
+function ago(t) {
+  if (!t) return '—';
+  const s = Math.max(0, D.now - t);
+  if (s < 90) return s + 's ago';
+  if (s < 5400) return Math.round(s / 60) + 'm ago';
+  if (s < 172800) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
+// A row is either one request at an instant or a quarter-hour of them. Both
+// print as a wall-clock time, because "which 15 minutes" is the question — the
+// range collapses to one time when the row is exact.
+const clock = t => new Date(t * 1000)
+  .toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const day = t => new Date(t * 1000)
+  .toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+function when(e) {
+  const t = `${day(e.start)} ${clock(e.start)}`;
+  // A bucket whose requests all landed in one second is a range of nothing.
+  return e.start === e.end ? t : `${t} – ${clock(e.end)}`;
+}
+function us(v) {
+  if (!v) return '—';
+  if (v < 1000) return Math.round(v) + ' µs';
+  if (v < 1e6) return (v / 1000).toFixed(v < 1e4 ? 1 : 0) + ' ms';
+  return (v / 1e6).toFixed(2) + ' s';
+}
+
+// The hour index is a unix hour, and hours that carried nothing are absent from
+// every series — so the x axis is built from the index, never from array
+// position, or a quiet night shifts the whole chart left.
+function hourAxis(...series) {
+  const hours = new Set();
+  for (const s of series) for (const r of s) hours.add(r.hour);
+  if (!hours.size) return [];
+  const lo = Math.min(...hours), hi = Math.max(...hours);
+  const out = [];
+  for (let h = lo; h <= hi; h++) out.push(h);
+  return out;
+}
+function align(axis, rows, pick) {
+  const by = new Map(rows.map(r => [r.hour, r]));
+  return axis.map(h => (by.has(h) ? pick(by.get(h)) : null));
+}
+const label = h => new Date(h * 3600 * 1000)
+  .toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit' });
+
+const style = getComputedStyle(document.documentElement);
+const col = n => style.getPropertyValue(n).trim();
+Chart.defaults.color = col('--dim');
+Chart.defaults.borderColor = col('--line');
+Chart.defaults.font.family = 'ui-sans-serif, system-ui, sans-serif';
+Chart.defaults.font.size = 11;
+Chart.defaults.animation = false;
+Chart.defaults.maintainAspectRatio = false;
+const legend = { legend: { labels: { boxWidth: 10, boxHeight: 10 } } };
+
+// Nothing measured is not a measurement. Without this an empty sketch draws its
+// clamp bucket, which reads as one request that took 57 seconds.
+function nothingYet(id, title, why) {
+  const c = document.getElementById(id);
+  c.parentElement.innerHTML =
+    `<div class="none"><b>${title}</b><span>${why}</span></div>`;
+}
+
+// ---- tiles ---------------------------------------------------------------
+const totalIn = D.herds.reduce((a, h) => a + h.total_in, 0);
+const totalOut = D.herds.reduce((a, h) => a + h.total_out, 0);
+const reqs = D.ips.reduce((a, r) => a + r.kinds.reduce((b, k) => b + k.count, 0), 0);
+const distinct = new Set(D.ips.map(r => r.ip)).size;
+document.getElementById('tiles').innerHTML = [
+  ['herds seen', fmt.format(D.herds_seen)],
+  ['herds live', fmt.format(D.herds_live)],
+  ['addresses', fmt.format(distinct)],
+  ['egress', bytes(totalOut)],
+  ['ingress', bytes(totalIn)],
+  ['requests', fmt.format(reqs)],
+  ['over h3', (() => {
+    const h3 = D.ips.reduce((a, r) => a + r.kinds.reduce((b, k) => b + k.h3, 0), 0);
+    return reqs ? `${Math.round(100 * h3 / reqs)}%` : '—';
+  })()],
+  ['blocked', fmt.format(D.blocked.length)],
+].map(([l, n]) => `<div class="tile"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
+
+document.getElementById('sub').textContent =
+  `read ${new Date(D.now * 1000).toLocaleString()} · addresses kept ${D.retention_days} days · ` +
+  `percentiles within ${(D.alpha * 100).toFixed(0)}% of true`;
+document.getElementById('alphanote').textContent =
+  'Percentiles are read off merged DDSketch buckets rather than stored, so every number ' +
+  `above is within ${(D.alpha * 100).toFixed(0)}% of the true one at any magnitude. ` +
+  'Sealed streams are excluded from the client leg: an SSE body ends when the dashboard ' +
+  'closes, which is not a latency.';
+
+// ---- bytes per hour, summed across herds --------------------------------
+{
+  const merged = new Map();
+  for (const h of D.herds) {
+    for (const r of h.hourly) {
+      const e = merged.get(r.hour) || { hour: r.hour, bytes_in: 0, bytes_out: 0 };
+      e.bytes_in += r.bytes_in; e.bytes_out += r.bytes_out;
+      merged.set(r.hour, e);
+    }
+  }
+  const rows = [...merged.values()].sort((a, b) => a.hour - b.hour);
+  const axis = hourAxis(rows);
+  if (!axis.length) nothingYet('bytes', 'Bytes per hour',
+    'No herd has moved a byte through this relay in the last week.');
+  else new Chart(document.getElementById('bytes'), {
+    type: 'bar',
+    data: {
+      labels: axis.map(label),
+      datasets: [
+        { label: 'out', data: align(axis, rows, r => r.bytes_out), backgroundColor: col('--out') },
+        { label: 'in', data: align(axis, rows, r => r.bytes_in), backgroundColor: col('--in') },
+      ],
+    },
+    options: {
+      plugins: {
+        ...legend,
+        title: { display: true, text: 'Bytes per hour', color: col('--fg') },
+        tooltip: { callbacks: { label: c => c.dataset.label + ': ' + bytes(c.parsed.y) } },
+      },
+      scales: {
+        x: { stacked: true, ticks: { maxTicksLimit: 8 } },
+        y: { stacked: true, ticks: { callback: bytes } },
+      },
+    },
+  });
+}
+
+// ---- distinct clients and herds per hour ---------------------------------
+{
+  // Herds that moved bytes in the hour, not herds merely connected: uptime is
+  // cumulative and has no hour axis, but the byte rings do.
+  const perHour = new Map();
+  for (const h of D.herds) {
+    if (h.id === '(node)') continue;
+    for (const r of h.hourly) perHour.set(r.hour, (perHour.get(r.hour) || 0) + 1);
+  }
+  const herdRows = [...perHour.entries()]
+    .map(([hour, herds]) => ({ hour, herds })).sort((a, b) => a.hour - b.hour);
+  const axis = hourAxis(D.clients, herdRows);
+  if (!axis.length) nothingYet('clients', 'Clients per hour',
+    'No client has reached this relay in the last week.');
+  else new Chart(document.getElementById('clients'), {
+    type: 'bar',
+    data: {
+      labels: axis.map(label),
+      datasets: [
+        {
+          label: 'distinct addresses',
+          data: align(axis, D.clients, r => r.clients),
+          backgroundColor: col('--alt'),
+        },
+        {
+          label: 'active herds',
+          data: align(axis, herdRows, r => r.herds),
+          backgroundColor: col('--out'),
+        },
+      ],
+    },
+    options: {
+      plugins: {
+        ...legend,
+        title: { display: true, text: 'Clients and herds per hour', color: col('--fg') },
+      },
+      scales: { x: { ticks: { maxTicksLimit: 8 } }, y: { beginAtZero: true, ticks: { precision: 0 } } },
+    },
+  });
+}
+
+// ---- latency over time --------------------------------------------------
+if (!D.latency.length) {
+  nothingYet('lat', 'Latency per hour',
+    'No request has crossed a tunnel yet. Relay-owned routes are not timed — ' +
+    'only traffic forwarded to a herd has two legs to measure.');
+} else {
+  const axis = hourAxis(D.latency);
+  const line = (name, pick, color, dash) => ({
+    label: name, data: align(axis, D.latency, pick), borderColor: color,
+    backgroundColor: color, borderWidth: 1.5, borderDash: dash, pointRadius: 0,
+    spanGaps: true, tension: .25,
+  });
+  new Chart(document.getElementById('lat'), {
+    type: 'line',
+    data: {
+      labels: axis.map(label),
+      datasets: [
+        line('client p50', r => r.client.p50 || null, col('--in')),
+        line('client p99', r => r.client.p99 || null, col('--in'), [4, 3]),
+        line('herd p50', r => r.server.p50 || null, col('--out')),
+        line('herd p99', r => r.server.p99 || null, col('--out'), [4, 3]),
+      ],
+    },
+    options: {
+      plugins: {
+        ...legend,
+        title: { display: true, text: 'Latency per hour', color: col('--fg') },
+        tooltip: { callbacks: { label: c => c.dataset.label + ': ' + us(c.parsed.y) } },
+      },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8 } },
+        y: { type: 'logarithmic', ticks: { callback: us } },
+      },
+    },
+  });
+}
+
+// ---- the distribution itself -------------------------------------------
+{
+  // bucket i holds (γ^(i-1), γ^i] and answers with 2γ^i/(γ+1) — the same
+  // mapping the server used, so the axis is the sketch's own.
+  const g = (1 + D.alpha) / (1 - D.alpha);
+  const edge = i => Math.max(1, 2 * Math.pow(g, i) / (g + 1));
+  const client = D.dist[0], server = D.dist[1];
+  const total = client.reduce((a, b) => a + b, 0) + server.reduce((a, b) => a + b, 0);
+  let lo = 0, hi = client.length - 1;
+  while (lo < hi && !client[lo] && !server[lo]) lo++;
+  while (hi > lo && !client[hi] && !server[hi]) hi--;
+  const idx = [];
+  for (let i = lo; i <= hi; i++) idx.push(i);
+  if (!total) idx.length = 0;
+  if (!idx.length) {
+    nothingYet('dist', 'Requests by latency bucket',
+      'Nothing measured yet, so there is no distribution — an empty sketch would ' +
+      'otherwise draw its clamp bucket as a 57-second request.');
+  } else new Chart(document.getElementById('dist'), {
+    type: 'bar',
+    data: {
+      labels: idx.map(i => us(edge(i))),
+      datasets: [
+        { label: 'client', data: idx.map(i => client[i]), backgroundColor: col('--in') },
+        { label: 'herd', data: idx.map(i => server[i]), backgroundColor: col('--out') },
+      ],
+    },
+    options: {
+      plugins: {
+        ...legend,
+        title: { display: true, text: 'Requests by latency bucket', color: col('--fg') },
+      },
+      scales: { x: { ticks: { maxTicksLimit: 10 } }, y: { beginAtZero: true } },
+    },
+  });
+}
+
+// ---- tables -------------------------------------------------------------
+function table(el, cols, rows, empty) {
+  if (!rows.length) {
+    el.outerHTML = `<p class="empty">${empty}</p>`;
+    return;
+  }
+  el.innerHTML =
+    '<thead><tr>' + cols.map(c => `<th class="${c.mono ? 'mono' : ''}">${c.h}</th>`).join('') +
+    '</tr></thead><tbody>' +
+    rows.map(r => '<tr>' + cols.map(c =>
+      `<td class="${c.mono ? 'mono' : ''}">${c.f(r)}</td>`).join('') + '</tr>').join('') +
+    '</tbody>';
+}
+
+table(document.getElementById('herds'), [
+  { h: 'id', mono: 1, f: h => h.id === '(node)' ? '(node)' : h.id.slice(0, 12) },
+  { h: 'first seen', f: h => ago(h.first_seen) },
+  { h: 'last seen', f: h => ago(h.last_seen) },
+  { h: 'connected', f: h => dur(h.connected_secs) },
+  { h: 'in', f: h => bytes(h.total_in) },
+  { h: 'out', f: h => bytes(h.total_out) },
+  // in + out, not egress alone: `control` is almost all inbound and a column
+  // of zeros next to 153 bytes of records is worse than no column.
+  ...['ohttp_stream', 'ohttp_unary', 'legacy', 'control', 'tunnel'].map(c => ({
+    h: c.replace('ohttp_', ''),
+    f: h => {
+      const k = h.classes.find(x => x.class === c);
+      return k && (k.bytes_in || k.bytes_out) ? bytes(k.bytes_in + k.bytes_out) : '—';
+    },
+  })),
+  { h: 'reqs', f: h => fmt.format(h.client.count) },
+  { h: 'client p50', f: h => us(h.client.p50) },
+  { h: 'client p99', f: h => us(h.client.p99) },
+  { h: 'herd p50', f: h => us(h.server.p50) },
+  { h: 'herd p99', f: h => us(h.server.p99) },
+  { h: 'fail', f: h => fmt.format(h.server.failed + h.server.timeout) },
+], D.herds, 'No herd has moved a byte through this relay yet.');
+
+// An address earns a row by having *worked*: one request that succeeded on a
+// route that means something. `meta` cannot count — /v1/version and /v1/proxies
+// answer 200 to any scanner — and a probe of an unknown path is a `forward`
+// that nothing routes, so it never has an ok. A blocked address is always
+// listed: this is the table its block is read off.
+const listed = D.ips.filter(r => r.blocked ||
+  r.kinds.some(k => k.ok > 0 && k.kind !== 'meta' && k.kind !== 'stats'));
+
+table(document.getElementById('ips'), [
+  {
+    h: 'address', mono: 1, f: r =>
+      `<button class="cidr" title="copy as CIDR" onclick="copy('${r.ip}')">${r.ip}</button>` +
+      (r.blocked ? ' <span class="blocked">blocked</span>' : ''),
+  },
+  { h: 'first seen', f: r => ago(r.first_seen) },
+  { h: 'last seen', f: r => ago(r.last_seen) },
+  { h: 'in', f: r => bytes(r.bytes_in) },
+  { h: 'out', f: r => bytes(r.bytes_out) },
+  { h: 'herds', f: r => r.herds.length ? r.herds.map(h => h.slice(0, 8)).join(' ') : '—' },
+], listed, D.ips.length
+  ? 'Every address that reached this relay only probed it; the events table below has them.'
+  : 'No client has reached this relay yet.');
+
+const hidden = D.ips.length - listed.length;
+document.getElementById('ipnote').innerHTML =
+  (hidden ? `${fmt.format(hidden)} addresses that only probed — nothing but refused or ` +
+    'unrouted requests, or the public <code>/v1/version</code> and <code>/v1/proxies</code> — ' +
+    'are left out of this table and are still in the events table below. ' : '') +
+  `Addresses are kept ${D.retention_days} days past their last request, for security-incident ` +
+  'response and regulatory blocking, and are pruned on every write. A relay has no per-client ' +
+  'identity — a tunnel secret belongs to a herd and a sealed request authenticates itself and ' +
+  'names nobody — so an address is the only client unit there is. What each one actually did ' +
+  'is the events table below: <code>reg</code> and <code>q</code> are a client, ' +
+  '<code>tunnel</code> and <code>attach</code> are a herd, <code>forward</code> is a herd\'s ' +
+  'own client, <code>gossip</code> is a peer. Click an address to copy it, then add it to the ' +
+  'blocklist file; it takes effect within 30 seconds and needs no restart.';
+
+// ---- events: one row per (address, kind) --------------------------------
+// The whole record, flattened. There is no row per request behind it — each
+// line is a kind an address used, folded into count, outcome and duration.
+const events = D.ips.flatMap(r => r.events.map(e => ({ ...e, ip: r.ip, blocked: r.blocked })))
+  .sort((a, b) => b.end - a.end);
+
+table(document.getElementById('events'), [
+  { h: 'when', mono: 1, f: when },
+  {
+    h: 'address', mono: 1, f: e => e.ip +
+      (e.blocked ? ' <span class="bad">blocked</span>' : ''),
+  },
+  { h: 'what', f: e => `<span class="kind">${e.kind}</span>` },
+  {
+    // A count, not a flag: one address moves between transports, so a bucket
+    // can be part h3 and part h2 — a phone that loses UDP mid-session.
+    h: 'via', f: e => e.h3 === 0 ? '<span class="h2">h2</span>'
+      : e.h3 === e.count ? '<span class="h3">h3</span>'
+      : `<span class="h3">h3 ${e.h3}</span><span class="h2">/${e.count}</span>`,
+  },
+  { h: 'n', f: e => e.exact ? '<span class="zero">1</span>' : fmt.format(e.count) },
+  { h: 'ok', f: e => e.ok ? `<span class="ok">${fmt.format(e.ok)}</span>` : '<span class="zero">0</span>' },
+  { h: 'failed', f: e => e.failed ? `<span class="bad">${fmt.format(e.failed)}</span>` : '<span class="zero">0</span>' },
+  { h: 'avg', f: e => us(e.avg_us) },
+  { h: 'worst', f: e => us(e.max_us) },
+  { h: 'ago', f: e => ago(e.end) },
+], events, 'Nothing has reached this relay yet.');
+
+document.getElementById('evnote').innerHTML =
+  '<b>Two resolutions, one shape.</b> A <code>tunnel</code> dial, an <code>attach</code> and a ' +
+  '<code>reg</code> publish are rare, so each is kept exactly — one row, one instant, ' +
+  'shown with a single time. A <code>q</code>, a <code>forward</code> or a <code>gossip</code> ' +
+  'is what a working relay <i>is</i>, so those fold into 15-minute buckets and show the window ' +
+  'they span. A kept event is just a bucket of one. ' +
+  '<b>Reading this page is not recorded; being refused is.</b> A successful read leaves no ' +
+  'trace here, in the addresses table, or in the clients-per-hour count — an operator is not ' +
+  'traffic, and a page that logs its own readers puts whoever is looking into what they are ' +
+  'looking at. A <code>stats</code> row you <i>do</i> see is someone guessing the token. ' +
+  '<code>failed</code> is any 4xx or 5xx, so a refused request and a 404 both count; a run of ' +
+  'them from one address is the shape worth seeing. <code>via</code> counts how many of the ' +
+  'row came over HTTP/3 rather than flagging it, because one address moves between ' +
+  'transports — a phone that loses UDP mid-session falls back to h2 and keeps working. ' +
+  'Timings are to the response <i>head</i>, ' +
+  'and are a mean and a worst rather than percentiles — the charts above are where the real ' +
+  'distribution lives, and a forwarded body streams on after the head, which is the client leg ' +
+  'up there. This detail is a ring: the oldest rows fall off an address that has been busy for ' +
+  'a month, and the per-kind counts in the addresses table are the part that stays complete.';
+
+document.getElementById('blocked').innerHTML = D.blocked.length
+  ? '<div class="wrap"><table><tbody>' +
+      D.blocked.map(b => `<tr><td class="mono">${b}</td></tr>`).join('') +
+      '</tbody></table></div>'
+  : '<p class="empty">Nothing is blocked. Add a CIDR or a bare address per line to the ' +
+    'blocklist file (<code>--blocklist</code>); the file is the audit record, so there is ' +
+    'no API to change it.</p>';
+
+function copy(t) { navigator.clipboard && navigator.clipboard.writeText(t); }
+</script>
+</body>
+</html>
