@@ -41,7 +41,11 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Hello {
     pub api: u32,
+    #[serde(default)]
+    pub herd_type: Option<String>,
     pub secret: String,
+    #[serde(default)]
+    pub ticket: Option<String>,
     #[serde(default)]
     pub ohttp_id: Option<String>,
     #[serde(default)]
@@ -56,10 +60,22 @@ pub struct Welcome {
 }
 
 /// A herd that may hold a tunnel, and the id it proved it owns.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Admitted {
+    pub scratch: bool,
+    pub lease: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub secret: String,
     pub ohttp_id: Option<String>,
+}
+
+#[cfg(test)]
+impl PartialEq for Admitted {
+    fn eq(&self, other: &Self) -> bool {
+        self.secret == other.secret
+            && self.scratch == other.scratch
+            && self.ohttp_id == other.ohttp_id
+            && self.lease.is_some() == other.lease.is_some()
+    }
 }
 
 /// The whole admission decision, as a function of plain values so a test can
@@ -69,6 +85,13 @@ pub struct Admitted {
 /// The error is the status the WebSocket path would have answered, so the
 /// address log reads the same whichever transport the herd dialled.
 pub fn admit(state: &AppState, peer: SocketAddr, hello: &Hello) -> Result<Admitted, StatusCode> {
+    if state.drain.active() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if let Some(node) = state.mesh.as_ref().and_then(|m| m.admission.as_ref()) {
+        node.own_permission()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
     // ⚠️ Not a layer. See the module docs.
     if state
         .blocked
@@ -99,7 +122,22 @@ pub fn admit(state: &AppState, peer: SocketAddr, hello: &Hello) -> Result<Admitt
         (Some(id), Some(proof)) => crate::accept_ohttp_id_raw(id, proof, &hello.secret),
         _ => None,
     };
+    let lease = match &state.auth {
+        Some(auth) => Some(auth.consume(
+            hello.ticket.as_deref().unwrap_or(""),
+            &hello.secret,
+            hello.ohttp_id.as_deref(),
+            hello.proof.as_deref(),
+        )?),
+        None => None,
+    };
+    state.stats.report_type(
+        &sha256_hex(hello.secret.as_bytes()),
+        hello.herd_type.as_deref(),
+    );
     Ok(Admitted {
+        scratch: hello.herd_type.as_deref() == Some("scratch"),
+        lease,
         secret: hello.secret.clone(),
         ohttp_id,
     })
@@ -227,6 +265,8 @@ pub async fn accept(state: AppState, conn: quinn::Connection, peer: SocketAddr) 
         "quic",
         bytes,
         ended,
+        admitted.lease,
+        admitted.scratch,
     )
     .await;
 }
@@ -238,10 +278,28 @@ mod tests {
     fn hello(secret: &str) -> Hello {
         Hello {
             api: crate::RELAY_API,
+            herd_type: None,
+            ticket: None,
             secret: secret.into(),
             ohttp_id: None,
             proof: None,
         }
+    }
+
+    #[test]
+    fn admitted_type_is_recorded_but_refused_type_is_not() {
+        let state = crate::tests::mesh_state("http://a.test");
+        let peer = "198.51.100.4:9".parse().unwrap();
+        let mut request = hello("short");
+        request.herd_type = Some("scratch".into());
+        assert!(admit(&state, peer, &request).is_err());
+        assert_eq!(state.stats.snapshot().herds_retained, 0);
+        request.secret = GOOD.into();
+        admit(&state, peer, &request).unwrap();
+        assert_eq!(state.stats.snapshot().herds_by_type.scratch, 1);
+        request.herd_type = None;
+        admit(&state, peer, &request).unwrap();
+        assert_eq!(state.stats.snapshot().herds_by_type.scratch, 1);
     }
 
     const GOOD: &str = "0123456789abcdef0123456789abcdef";
@@ -265,6 +323,8 @@ mod tests {
         assert_eq!(
             admit(&state, anyone, &hello(GOOD)),
             Ok(Admitted {
+                scratch: false,
+                lease: None,
                 secret: GOOD.into(),
                 ohttp_id: None
             })
@@ -299,6 +359,16 @@ mod tests {
         let peer: SocketAddr = "198.51.100.4:9".parse().unwrap();
         assert_eq!(
             admit(&state, peer, &hello(GOOD)),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn a_draining_relay_refuses_quic_placement() {
+        let state = crate::tests::mesh_state("http://a.test");
+        state.drain.begin(30);
+        assert_eq!(
+            admit(&state, "198.51.100.4:9".parse().unwrap(), &hello(GOOD)),
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
     }

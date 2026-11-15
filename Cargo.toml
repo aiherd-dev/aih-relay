@@ -11,6 +11,12 @@ name = "aih-relay"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1"
+aih-swarm = { path = "swarm", features = ["network"] }
+aih-platform = { path = "platform" }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+aih-auth = { path = "auth", default-features = false }
+anyhow = "1"
 wsio = { path = "wsio" }
 axum = { version = "0.8.8", features = ["ws"] }
 tokio = { version = "1.50", features = [
@@ -40,6 +46,8 @@ base64 = "0.22"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 rustls-acme = { version = "0.15", default-features = false, features = ["ring", "webpki-roots", "tls12", "axum", "tokio"] }
 axum-server = { version = "0.8", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
+tower-http = { version = "0.6", default-features = false, features = ["timeout"] }
 # The h3 stack, opt-in behind --h3. Pinned to `ring` on purpose: this crate
 # already gets ring through rustls-acme, and quinn defaults to aws-lc-rs — two
 # providers in one graph compile cleanly and then panic at runtime.
@@ -54,7 +62,6 @@ ring = "0.17"
 # APNs is HTTP/2 only, so ureq cannot reach it: this is the TLS half of the
 # dial that hyper's http2 client then speaks.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-webpki-roots = "1"
 # Calling the Router as a service from the h3 bridge; also the test helper.
 tower = { version = "0.5", features = ["util"] }
 # `BodyExt::frame`, so the h3 bridge can forward a response body frame by frame
@@ -62,7 +69,11 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
 [dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+tempfile = "3"
+tokio = { version = "1.50", features = ["test-util"] }
 
 [workspace]
 resolver = "2"
-members = ["wsio", "ohttpcore"]
+members = ["swarm", "auth", "platform", "wsio", "ohttpcore"]
+default-members = ["."]

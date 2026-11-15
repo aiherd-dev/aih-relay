@@ -30,6 +30,9 @@ const NN: usize = 12;
 const HDR_LEN: usize = 7;
 
 const REC_SIG_CONTEXT: &[u8] = b"aiherd/rec/v1";
+const ENTRY_SIG_CONTEXT: &[u8] = b"aiherd/oauth-entry/v1";
+const PAIR_PIN_LABEL: &[u8] = b"aiherd/pair-pin";
+const PAIR_PIN_SALT: &[u8] = b"aiherd/pair-pin/v2";
 /// Verbatim RFC 9458: the label, a zero byte, then the 7-byte header.
 const REQ_INFO_LABEL: &[u8] = b"message/bhttp request";
 const RESP_EXPORT_LABEL: &[u8] = b"message/bhttp response";
@@ -90,6 +93,16 @@ impl Keys {
         }
     }
 
+    pub fn psk_only(psk: [u8; 32], psk_id: [u8; 12]) -> Keys {
+        // sig and mbox are placeholders: a PSK-only client must never sign or open a box.
+        Keys {
+            sig: SigningKey::from_bytes(&[0u8; 32]),
+            psk,
+            psk_id,
+            mbox: [0u8; 32],
+        }
+    }
+
     /// The routing id: SHA-256 of the signing pubkey, first 16 bytes, hex.
     pub fn id(&self) -> String {
         let d = Sha256::digest(self.sig.verifying_key().as_bytes());
@@ -108,11 +121,15 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    fn nib(c: u8) -> Option<u8> {
+        (c as char).to_digit(16).map(|d| d as u8)
+    }
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
         return None;
     }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
+    b.chunks(2)
+        .map(|p| Some(nib(p[0])? << 4 | nib(p[1])?))
         .collect()
 }
 
@@ -198,6 +215,75 @@ pub fn verify_record(id_hex: &str, blob: &[u8], now: u64) -> Result<Record, Erro
     // here so relays never store or serve one.
     parse_key_config(&rec.key_config)?;
     Ok(rec)
+}
+
+pub struct Entry {
+    pub id: String,
+    pub expiry: u64,
+    pub psk: [u8; 32],
+    pub psk_id: [u8; 12],
+    pub canonical_id: String,
+    pub relay: String,
+    pub name: String,
+}
+
+/// blob = pk_sig(32) || sig(64) || expiry(8) || psk(32) || psk_id(12) || canonical(16) || relay_len(2) || relay || name
+pub fn sign_entry(
+    keys: &Keys,
+    expiry: u64,
+    canonical_id: &str,
+    relay: &str,
+    name: &str,
+) -> Result<Vec<u8>, Error> {
+    let canonical = unhex(canonical_id)
+        .filter(|c| c.len() == 16)
+        .ok_or(Error::Format)?;
+    let relay_len = u16::try_from(relay.len()).map_err(|_| Error::Format)?;
+    let mut body = expiry.to_be_bytes().to_vec();
+    body.extend_from_slice(&keys.psk);
+    body.extend_from_slice(&keys.psk_id);
+    body.extend_from_slice(&canonical);
+    body.extend_from_slice(&relay_len.to_be_bytes());
+    body.extend_from_slice(relay.as_bytes());
+    body.extend_from_slice(name.as_bytes());
+    let mut msg = ENTRY_SIG_CONTEXT.to_vec();
+    msg.extend_from_slice(&body);
+    let mut out = keys.sig.verifying_key().as_bytes().to_vec();
+    out.extend_from_slice(&keys.sig.sign(&msg).to_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn verify_entry(blob: &[u8], now: u64) -> Result<Entry, Error> {
+    if blob.len() < 32 + 64 + 8 + 32 + 12 + 16 + 2 {
+        return Err(Error::Format);
+    }
+    let pk = VerifyingKey::from_bytes(blob[..32].try_into().unwrap())
+        .map_err(|_| Error::BadSignature)?;
+    let sig = Signature::from_bytes(blob[32..96].try_into().unwrap());
+    let body = &blob[96..];
+    let mut msg = ENTRY_SIG_CONTEXT.to_vec();
+    msg.extend_from_slice(body);
+    pk.verify(&msg, &sig).map_err(|_| Error::BadSignature)?;
+    let expiry = u64::from_be_bytes(body[..8].try_into().unwrap());
+    if expiry <= now {
+        return Err(Error::Expired);
+    }
+    let relay_len = u16::from_be_bytes(body[68..70].try_into().unwrap()) as usize;
+    let rest = &body[70..];
+    if rest.len() < relay_len {
+        return Err(Error::Format);
+    }
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| Error::Format);
+    Ok(Entry {
+        id: hex(&Sha256::digest(pk.as_bytes())[..16]),
+        expiry,
+        psk: body[8..40].try_into().unwrap(),
+        psk_id: body[40..52].try_into().unwrap(),
+        canonical_id: hex(&body[52..68]),
+        relay: text(&rest[..relay_len])?,
+        name: text(&rest[relay_len..])?,
+    })
 }
 
 // ---- attach proof (§11.3, proof-of-key variant) ----
@@ -339,6 +425,7 @@ pub struct ClientCtx {
     secret: Vec<u8>,
     chunked_secret: Vec<u8>,
     enc: Vec<u8>,
+    pair_secret: [u8; 32],
 }
 
 /// What the server derives while opening the request, to seal the response.
@@ -347,6 +434,7 @@ pub struct ServerCtx {
     secret: Vec<u8>,
     chunked_secret: Vec<u8>,
     enc: Vec<u8>,
+    pair_secret: [u8; 32],
 }
 
 pub fn encapsulate_request(
@@ -367,6 +455,9 @@ pub fn encapsulate_request(
     let mut chunked_secret = vec![0u8; NK];
     ctx.export(CHUNKED_EXPORT_LABEL, &mut chunked_secret)
         .map_err(|_| Error::Crypto)?;
+    let mut pair_secret = [0u8; 32];
+    ctx.export(PAIR_PIN_LABEL, &mut pair_secret)
+        .map_err(|_| Error::Crypto)?;
     let enc = enc.to_bytes().to_vec();
     let mut body = h.to_vec();
     body.extend_from_slice(&enc);
@@ -377,8 +468,36 @@ pub fn encapsulate_request(
             secret,
             chunked_secret,
             enc,
+            pair_secret,
         },
     ))
+}
+
+pub fn pair_commit(n_p: &[u8; 32]) -> String {
+    hex(&Sha256::digest(n_p))
+}
+
+pub fn derive_pair_pin(secret: &[u8; 32], n_p: &[u8; 32], n_h: &[u8; 32]) -> String {
+    let mut info = [0u8; 64];
+    info[..32].copy_from_slice(n_p);
+    info[32..].copy_from_slice(n_h);
+    let mut out = [0u8; 4];
+    Hkdf::<Sha256>::new(Some(PAIR_PIN_SALT), secret)
+        .expand(&info, &mut out)
+        .expect("4 bytes is a valid HKDF length");
+    format!("{:06}", u32::from_be_bytes(out) % 1_000_000)
+}
+
+impl ClientCtx {
+    pub fn pair_secret(&self) -> &[u8; 32] {
+        &self.pair_secret
+    }
+}
+
+impl ServerCtx {
+    pub fn pair_secret(&self) -> &[u8; 32] {
+        &self.pair_secret
+    }
 }
 
 /// The KEM half of decapsulation, which is where the X25519 is and which does
@@ -432,12 +551,16 @@ fn open_with(keys: &Keys, d: &Decapped) -> Result<(Vec<u8>, ServerCtx), Error> {
     let mut chunked_secret = vec![0u8; NK];
     ctx.export(CHUNKED_EXPORT_LABEL, &mut chunked_secret)
         .map_err(|_| Error::Crypto)?;
+    let mut pair_secret = [0u8; 32];
+    ctx.export(PAIR_PIN_LABEL, &mut pair_secret)
+        .map_err(|_| Error::Crypto)?;
     Ok((
         pt,
         ServerCtx {
             secret,
             chunked_secret,
             enc: d.enc.to_vec(),
+            pair_secret,
         },
     ))
 }
@@ -617,7 +740,14 @@ pub struct ResponseDechunker {
     counter: u64,
     buf: Vec<u8>,
     final_marker_seen: bool,
+    failed: bool,
 }
+
+// A single unauthenticated ciphertext must fit before it can be opened.
+// Allow the gateway's 32 MiB response plus metadata, but never let a relay's
+// length prefix or unfinished final chunk retain an unlimited stream. This
+// is a per-chunk limit; legitimate long-lived streams have no total limit.
+const MAX_RESPONSE_CHUNK_BYTES: usize = 40 * 1024 * 1024;
 
 impl ResponseDechunker {
     pub fn new(cctx: &ClientCtx) -> ResponseDechunker {
@@ -628,53 +758,91 @@ impl ResponseDechunker {
             counter: 0,
             buf: Vec::new(),
             final_marker_seen: false,
+            failed: false,
         }
     }
 
     /// Append stream bytes; returns every complete non-final chunk they close.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        if self.failed {
+            return Err(Error::Format);
+        }
+        let result = self.push_inner(data);
+        if result.is_err() {
+            self.failed = true;
+            self.buf = Vec::new();
+        }
+        result
+    }
+
+    fn push_inner(&mut self, mut data: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         use aes_gcm::aead::{Aead, KeyInit};
-        self.buf.extend_from_slice(data);
+        // Copy only the current nonce/header/frame. Draining a whole network
+        // batch for every tiny frame makes coalesced streams quadratic.
+        fn fill(buf: &mut Vec<u8>, data: &mut &[u8], target: usize) -> bool {
+            let n = (target - buf.len()).min(data.len());
+            buf.extend_from_slice(&data[..n]);
+            *data = &data[n..];
+            buf.len() == target
+        }
         if self.cipher.is_none() {
-            if self.buf.len() < NK {
+            if !fill(&mut self.buf, &mut data, NK) {
                 return Ok(vec![]);
             }
-            let response_nonce: Vec<u8> = self.buf.drain(..NK).collect();
-            let (key, base) = chunked_key_nonce(&self.chunked_secret, &self.enc, &response_nonce);
+            let (key, base) = chunked_key_nonce(&self.chunked_secret, &self.enc, &self.buf);
+            self.buf.clear();
             self.cipher = Some((aes_gcm::Aes256Gcm::new((&key).into()), base));
         }
         let mut out = Vec::new();
-        while !self.final_marker_seen {
-            let Some((len, consumed)) = varint_decode(&self.buf) else {
-                break;
-            };
+        loop {
+            if self.final_marker_seen {
+                if data.len() > MAX_RESPONSE_CHUNK_BYTES - self.buf.len() {
+                    return Err(Error::Format);
+                }
+                self.buf.extend_from_slice(data);
+                return Ok(out);
+            }
+            if self.buf.is_empty() && !fill(&mut self.buf, &mut data, 1) {
+                return Ok(out);
+            }
+            let prefix_len = 1usize << (self.buf[0] >> 6);
+            if self.buf.len() < prefix_len && !fill(&mut self.buf, &mut data, prefix_len) {
+                return Ok(out);
+            }
+            let (len, consumed) = varint_decode(&self.buf).ok_or(Error::Format)?;
             if len == 0 {
                 // Everything after the marker is the final chunk; it can only
                 // be opened once the stream ends (finish()).
-                self.buf.drain(..consumed);
+                self.buf.clear();
                 self.final_marker_seen = true;
-                break;
+                continue;
+            }
+            // Check in u64 before conversion: a 62-bit QUIC varint must not
+            // truncate on wasm32 or overflow when the prefix is added.
+            if !(16..=MAX_RESPONSE_CHUNK_BYTES as u64).contains(&len) {
+                return Err(Error::Format);
             }
             let len = len as usize;
-            if self.buf.len() < consumed + len {
-                break;
+            if !fill(&mut self.buf, &mut data, consumed + len) {
+                return Ok(out);
             }
-            self.buf.drain(..consumed);
-            let ct: Vec<u8> = self.buf.drain(..len).collect();
             let (cipher, base) = self.cipher.as_ref().unwrap();
             let nonce = chunk_nonce(base, self.counter);
             self.counter += 1;
             let pt = cipher
-                .decrypt((&nonce).into(), ct.as_slice())
+                .decrypt((&nonce).into(), &self.buf[consumed..])
                 .map_err(|_| Error::Crypto)?;
+            self.buf.clear();
             out.push(pt);
         }
-        Ok(out)
     }
 
     /// Call at end of stream: opens the final chunk, or proves truncation.
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
         use aes_gcm::aead::Aead;
+        if self.failed {
+            return Err(Error::Format);
+        }
         if !self.final_marker_seen {
             return Err(Error::Truncated);
         }
@@ -1150,6 +1318,53 @@ mod tests {
     }
 
     #[test]
+    fn chunked_rejects_oversized_declarations_before_buffering() {
+        let (_, cctx) = ctx_pair();
+        // A relay can invent the nonce and length without knowing any key.
+        for length in [40 * 1024 * 1024 + 1, 1u64 << 32, (1u64 << 62) - 1] {
+            let mut wire = vec![0; NK];
+            varint_encode(length, &mut wire);
+            let mut de = ResponseDechunker::new(&cctx);
+            assert_eq!(de.push(&wire).unwrap_err(), Error::Format);
+            assert!(de.buf.is_empty());
+            assert!(de.push(b"ignored after failure").is_err());
+        }
+    }
+
+    #[test]
+    fn chunked_final_ciphertext_is_bounded_without_an_authenticated_head() {
+        let (_, cctx) = ctx_pair();
+        let mut de = ResponseDechunker::new(&cctx);
+        de.push(&[0; NK + 1]).unwrap(); // nonce, then final marker
+        let block = [0; 64 * 1024];
+        for _ in 0..640 {
+            assert!(de.push(&block).unwrap().is_empty());
+        }
+        assert_eq!(de.push(&[0]).unwrap_err(), Error::Format);
+        assert!(de.buf.is_empty());
+        assert!(de.finish().is_err());
+    }
+
+    #[test]
+    fn chunked_coalesced_frames_preserve_order_without_retaining_the_batch() {
+        let (sctx, cctx) = ctx_pair();
+        let (mut ch, mut wire) = ResponseChunker::new(&sctx).unwrap();
+        for i in 0u32..4096 {
+            wire.extend(ch.seal_chunk(&i.to_be_bytes()).unwrap());
+        }
+        wire.extend(ch.seal_final(b"").unwrap());
+        let mut de = ResponseDechunker::new(&cctx);
+        let chunks = de.push(&wire).unwrap();
+        assert_eq!(chunks.len(), 4096);
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk, &(i as u32).to_be_bytes());
+        }
+        // Buffer capacity depends on one frame, not a coalesced transport read.
+        assert!(de.buf.capacity() < 1024);
+        assert_eq!(de.finish().unwrap(), b"");
+    }
+
+    #[test]
     fn chunked_truncation_is_named_not_silent() {
         let (sctx, cctx) = ctx_pair();
         let (mut ch, prefix) = ResponseChunker::new(&sctx).unwrap();
@@ -1205,6 +1420,19 @@ mod tests {
         );
         assert!(unhex("abc").is_none());
         assert!(unhex("zz").is_none());
+    }
+
+    #[test]
+    fn unhex_rejects_anything_but_ascii_hex_digits() {
+        assert!(unhex("é").is_none());
+        assert!(unhex("aé").is_none());
+        assert!(unhex("aébc").is_none());
+        assert!(unhex("+a").is_none());
+        assert!(unhex("-1").is_none());
+        assert!(unhex(" a").is_none());
+        assert!(unhex("abc").is_none());
+        assert_eq!(unhex("").unwrap(), Vec::<u8>::new());
+        assert_eq!(unhex("0aFf").unwrap(), vec![0x0a, 0xff]);
     }
 
     // ---- the mailbox (docs/mailbox.md) ----
@@ -1272,5 +1500,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verify_box(&k.id(), &other, 1000), Err(Error::WrongId));
+    }
+
+    #[test]
+    fn an_entry_round_trips_and_names_its_signer() {
+        let keys = Keys::derive(&[7u8; 32]);
+        let canonical = Keys::derive(&[9u8; 32]).id();
+        let blob = sign_entry(&keys, 2_000, &canonical, "https://relay.example", "studio").unwrap();
+        let e = verify_entry(&blob, 1_000).unwrap();
+        assert_eq!(e.id, keys.id());
+        assert_eq!((e.psk, e.psk_id), (keys.psk, keys.psk_id));
+        assert_eq!(e.canonical_id, canonical);
+        assert_eq!(
+            (e.relay.as_str(), e.name.as_str()),
+            ("https://relay.example", "studio")
+        );
+        assert!(matches!(verify_entry(&blob, 2_000), Err(Error::Expired)));
+        let mut forged = blob.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            verify_entry(&forged, 1_000),
+            Err(Error::BadSignature)
+        ));
+        assert!(matches!(
+            verify_entry(&blob[..100], 1_000),
+            Err(Error::Format)
+        ));
+    }
+
+    #[test]
+    fn both_ends_derive_the_same_pin_only_from_the_same_nonces() {
+        let herd = Keys::derive(&[7u8; 32]);
+        let (sk, pk) = gen_kem_keypair();
+        let cfg = key_config(1, &pk);
+        let client = Keys::psk_only(herd.psk, herd.psk_id);
+        let (blob, cctx) = encapsulate_request(&client, &cfg, b"hello").unwrap();
+        let (plain, sctx) = decapsulate_request(&herd, &[(1, &sk)], &blob).unwrap();
+        assert_eq!(plain, b"hello");
+        assert_eq!(cctx.pair_secret(), sctx.pair_secret());
+        let (n_p, n_h) = ([1u8; 32], [2u8; 32]);
+        let pin = derive_pair_pin(cctx.pair_secret(), &n_p, &n_h);
+        assert_eq!(pin, derive_pair_pin(sctx.pair_secret(), &n_p, &n_h));
+        assert_eq!(pin.len(), 6);
+        assert!(pin.bytes().all(|b| b.is_ascii_digit()));
+        assert_ne!(
+            pin,
+            derive_pair_pin(sctx.pair_secret(), &n_p, &[3u8; 32]),
+            "1-in-10^6 flake"
+        );
+        assert_ne!(
+            pin,
+            derive_pair_pin(sctx.pair_secret(), &[4u8; 32], &n_h),
+            "1-in-10^6 flake"
+        );
+        assert_eq!(pair_commit(&n_p).len(), 64);
+        assert_ne!(pair_commit(&n_p), pair_commit(&n_h));
+    }
+
+    #[test]
+    fn pair_pin_and_commit_known_answers() {
+        assert_eq!(
+            derive_pair_pin(&[0x11; 32], &[0x22; 32], &[0x33; 32]),
+            "200061"
+        );
+        assert_eq!(
+            pair_commit(&[0x01; 32]),
+            "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793"
+        );
     }
 }

@@ -1,0 +1,25 @@
+[Unit]
+Description=AIHerd authentication service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/aih-auth serve --state-dir %h/.local/state/aih-auth --providers %h/.config/aiherd-auth/providers.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=25
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/aih-auth
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=256M
+TasksMax=128
+
+[Install]
+WantedBy=default.target

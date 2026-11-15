@@ -200,8 +200,8 @@ One route, one credential file per provider, no disk state.
 
 **It is the relay binary with a different role**, `aih-relay --push-only`, not a
 new crate: it wants the same rustls-acme listener, the same systemd unit and
-the same deploy in `dist/`, and keeping the voucher's two halves in one
-module (`src/push.rs`) is what keeps them agreeing. `--push-only` builds a
+the same deploy in `dist/proxy/`, and keeping the voucher's two halves in one
+module (`proxy/src/push.rs`) is what keeps them agreeing. `--push-only` builds a
 Router with `POST /v1/push` and nothing else — no tunnels, no mesh, no stats, no
 gossip. **It runs on its own host.** On the relay's host the key-custody
 argument evaporates and this document is pointless.
@@ -335,7 +335,7 @@ tests above.
 Everything above except the provider round trips, which need an APNs auth key
 that does not exist yet (push.md, "Prove it before building anything").
 
-- `src/push.rs` — both halves. `voucher()` is the relay route,
+- `proxy/src/push.rs` — both halves. `voucher()` is the relay route,
   `serve_push_only()` is the box; `Apns` and `Fcm` hold the caches and the
   senders.
 - `src/push.rs` — the herd's `Notifier`, spawned in `web.rs` off

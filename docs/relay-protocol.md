@@ -5,10 +5,9 @@ WebSocket open; HTTP/2 runs inside that socket with the roles inverted, so a
 box with a real address ends up holding an h2 *client* pointed back at a laptop
 that has none.
 
-It is deliberately dumb and forgetful — no database, nothing on disk but the
-certificate cache, the blocklist and the stats snapshot (*Operating it*),
-nothing across a restart except by clients reconnecting — and it is
-**not trusted**. Everything below follows from that last part.
+The relay cannot decrypt application traffic and is **not trusted** with it.
+It persists certificates, blocklists, statistics, admission state, and account
+bandwidth policy floors; client connections are rebuilt after a restart.
 `docs/remote-protocol.md` is the design; this is what the relay itself speaks.
 
 ## The routes
@@ -24,8 +23,10 @@ nothing across a restart except by clients reconnecting — and it is
 | `GET /v1/version` | anyone | nothing; it is what this relay is |
 | `POST /v1/gossip` | a peer node | the cluster key |
 | `GET /v1/stats` | an operator | the stats token |
+| `GET /v1/bandwidth` | an operator | the stats token |
+| `PUT /v1/bandwidth/policy` | an operator | the stats token and an auth-signed account policy |
 | `GET /stats` | an operator | the stats token |
-| everything else | a herd's own clients | `X-Aih-Secret`, forwarded down the tunnel |
+| everything else | unsupported | refused with 401, including `X-Aih-Secret` |
 
 All of it is HTTP/2 or HTTP/1.1 over TCP, and the same routes over HTTP/3 on UDP
 443 — the default wherever TLS terminates here, `--disable-h3` to turn it off.
@@ -43,12 +44,98 @@ minutes. It is retired by the herd publishing an empty one, never by the relay
 — a node can only unset its own gossip entry, and the node that sees the
 tunnel come back is often not the node holding the box.
 
-Four of those — `/v1/reg/{id}`, `/v1/box/{id}`, `/v1/q/{id}`, `/v1/proxies` —
-answer CORS for
-exactly `https://web.aiherd.dev` and no other origin. Not `*`: a random page
-should not be able to probe the mesh from a visitor's browser. Everything else
-is same-origin only, `/v1/attach` included — that is a herd route, and a
-browser has no business there.
+The public discovery and encrypted-request routes, including `/v1/version`,
+`/v1/reg/{id}`, `/v1/box/{id}`, `/v1/q/{id}` and `/v1/proxies`, answer CORS for
+exactly `https://web.aiherd.dev` and `https://share.aiherd.dev`. They return
+`Vary: Origin` and do not allow cookies. `/v1/attach` remains a herd-only route
+with no browser CORS permission.
+
+File sharing is advertised by the additive `file-share-v1` entry in
+`GET /v1/version`'s `features` array. Forwarding `/v1/q/{id}` sets
+`x-aih-ohttp-route` to the URL's ID on the downstream `/ohttp` request; a
+client-supplied copy is not forwarded. The herd treats this as an untrusted
+key selector and still requires successful decryption. Each share has its
+own receiver key, PSK and read-only dispatcher, outside the device credential
+table. Share IDs attach to the existing authenticated herd tunnel and do not
+create separate herd statistics rows.
+
+## Account bandwidth
+
+`account-bandwidth-v1` in `/v1/version` advertises soft account-wide transfer
+rate limits. Auth issues a signed `bandwidth` policy with the herd credential:
+`version`, `mode` (`limited`, `unlimited`, or `blocked`), `bytes_per_second`, and
+`burst_bytes`. Auth owns the policy, but never approves individual transfers or
+renews bandwidth leases. Existing credentials without this claim use an
+unlimited version-zero baseline until a verified policy arrives. New accounts
+are unlimited by default. Source, herd, and node protective limits still apply.
+
+The budget key is SHA-256 of `issuer + NUL + account_id`, from verified tunnel
+authentication. Every routing alias, connection, and herd owned by that account
+shares its local bucket. Both upload and download encrypted body bytes consume
+the same allowance; TLS, framing, retransmissions, and control endpoints do not.
+HTTP/1, HTTP/2, and HTTP/3 use the same admission and pacing code. Dispatch checks
+that the resolved tunnel still matches the identity charged before upload.
+Blocked policies reject new data requests with `403 bandwidth_blocked` and pause
+existing bodies; they do not trigger another login.
+
+Every five seconds each relay publishes a `bw/<account-key>` KV entry through
+its authenticated gossip mesh. It contains the effective policy, participation,
+and cumulative directional usage. A relay observing the account on N active
+relays uses rate R/N and burst B/N (at least one byte locally). There is no
+coordinator or synchronous request for credits. Participation expires after
+30 seconds without a newer account KV version; replayed deltas and unrelated
+node heartbeats cannot renew it. Graceful disconnect propagates an inactive
+entry; a failed relay disappears after expiry. The bucket starts empty and is
+never refilled by reconnect, policy replacement, or a change in participation.
+Queued frames admitted before a share reduction can temporarily borrow up to
+their previous 16-KiB quantum; subsequent transfers repay that debt. Upload deadlines exclude deliberate
+limiter waits while retaining their budget for client/handler stalls. Transport
+idle timeouts remain; extremely small fractional shares that cannot send one
+byte within the 300-second connection idle window need a larger allowance.
+
+This is eventual consistency, not a hard global ceiling: joins and failovers
+can briefly overshoot until gossip converges. A prolonged network partition
+can extend overshoot for the duration of the partition. There is deliberately
+no partition coordinator or static-share fallback. All participating relays
+must support this feature and share an authenticated mesh; independent relays
+or older binaries cannot enforce a combined allowance.
+
+`--bandwidth-file` selects durable policy/usage state. By default it is
+`<stats-file with .bandwidth extension>/state.json`, in a private directory.
+An explicit path must also have a private (0700), user-owned parent. Invalid or
+incompatible state refuses startup rather than resetting policy floors. The
+adjacent `state.auth-cache.json` retains issuer keys and credential revocations,
+so restart and reconnect do not depend on contacting auth. The existing
+asynchronous key/revocation refresh remains; an outage delays new revocations.
+
+The highest accepted policy version persists and propagates through gossip.
+An older credential can prove identity but cannot roll policy back. Equal
+versions with different contents are refused. To change a running account,
+use the auth operator commands documented in [auth/README.md](../auth/README.md#account-bandwidth-policies)
+and deliver its exported signed policy with an authenticated
+`PUT /v1/bandwidth/policy`, JSON `{"token":"<signed policy JWT>"}`. Database
+changes alone do not update existing offline credentials. The endpoint requires
+the same operator authentication as `/v1/stats`; no browser CORS is exposed.
+
+`GET /v1/bandwidth` returns effective policy, observed participant count, local
+rate/burst, and local/aggregate uploaded/downloaded bytes. Counters merge by
+maximum per relay and durable counter epoch, so duplicate gossip cannot add
+usage twice. State is sampled every five seconds and flushed on graceful
+termination. An abrupt crash can lose unsampled bytes; these are observational
+counters, not a monthly quota or billing ledger. Policy state is bounded to
+1024 accounts and 256 usage origins per account; capacity exhaustion refuses
+new identities instead of evicting a policy floor. Exhausted usage-origin
+capacity sets `usage_truncated`; participation still counts for rate sharing.
+
+Validation: `cargo test --locked -p aih-auth -p aih-relay`, then
+`uv run tests/relay_bandwidth_e2e.py --relay-binary target/debug/aih-relay`.
+The acceptance rig also supports `--cloud <owned-cloud.json>` for two disposable
+OCI nodes, measuring full/split rates, killing and restarting a relay, gossip
+usage convergence, signed policy changes, and reconnects while auth is offline.
+Its synthetic marked scratch herds use real credential/DPoP/routing admission
+and WS/h2 forwarding with opaque echo payloads; it does not test application
+OHTTP decryption. Retain the secret-free results and scratch manifests, and
+remove the isolated processes/configuration after the run.
 
 ## The version, and who is allowed to care
 
@@ -87,8 +174,11 @@ refuse every relay there is.
 
 ## Two identities, and why they are separate
 
-**The tunnel secret** routes forwarded traffic and claims the tunnel. It is the
-herd's credential, presented as `X-Aih-Secret`.
+**The tunnel secret** identifies the herd connection and authorizes relay control
+operations such as attachment claims. The relay receives it in the WebSocket
+handshake or QUIC hello. It cannot authorize application API calls. The herd's
+tunnel router exposes only `POST /ohttp`, and the relay refuses legacy plaintext
+forwarding even when the caller presents the correct `X-Aih-Secret`.
 
 **The OHTTP id** routes sealed traffic: `SHA-256(pk_sig)[..16]`, where `pk_sig`
 comes from the pairing key's schedule (§11.1). The relay maps id → tunnel
@@ -178,14 +268,16 @@ relay.
 `GET /j/<secret>` traded the secret in the URL for a cookie, and the browser
 then loaded the dashboard down the tunnel. It was the one route that undid the
 whole arrangement above, so it was deleted rather than deprecated — and with it
-the cookie, because `forward` reading it would have left every browser that
-ever scanned a QR authenticated for another month. `forward` takes
-`X-Aih-Secret` and nothing else.
+the cookie. Plaintext forwarding using `X-Aih-Secret` has also been removed:
+the relay knows that credential, so accepting it as API authorization defeats
+the paired-device boundary. All application calls through a relay require OHTTP.
+See [the endpoint boundary audit](security-boundaries.md) for the current routing rules.
 
 A leftover cookie is now a leftover, not a credential:
 
     GET /j/<anything>              401
     Cookie: aih=<a real secret>    401
+    X-Aih-Secret: <real secret>    401
 
 ## Operating it
 
@@ -196,7 +288,7 @@ are rate-limited at five per week.
 
 Build and ship:
 
-    podman build --platform linux/arm64 -t aih-relay -f dist/Containerfile .
+    podman build --platform linux/arm64 -t aih-relay -f dist/proxy/Containerfile .
     # extract /aih-relay, scp it, install -m755, systemctl restart
 
 Two things that will bite:
@@ -213,6 +305,81 @@ Two things that will bite:
 Rollback is one `mv`: each deploy leaves the previous binary as
 `/usr/local/bin/aih-relay.prev`. Tunnels live only in memory, so a restart just
 makes every herd reconnect, within about thirty seconds.
+
+### Forwarding fairness
+
+`POST /v1/q/{id}` shares forwarding budgets across HTTP/1, HTTP/2 and HTTP/3.
+The observable client is its resolved IPv4 address or IPv6 /64 prefix, not a
+paired device hidden inside OHTTP. IPv4-mapped IPv6 addresses use the IPv4
+bucket. Behind a trusted loopback proxy, the same forwarded-address policy as
+the blocklist applies; the proxy must replace untrusted forwarded headers.
+Devices behind one NAT share their allowance. Multiple addresses or accounts
+can represent the same actor, so this is not an authenticated device quota.
+
+Defaults count request and response body bytes together:
+
+| Scope | Body bytes/second | Requests/second |
+|---|---:|---:|
+| Source address/prefix | 8 MiB | 1000 |
+| Herd, across all its routing aliases | 32 MiB | 2000 |
+| Relay | 64 MiB | — |
+
+Source and herd byte buckets allow a 64 KiB burst. The aggregate relay bucket
+retains 256 KiB by default, so a brief scheduler delay does not discard most
+of its refill credit: 256 KiB stores about 3.9 ms at the default 64 MiB/s rate,
+while 64 KiB stores less than 1 ms. The average byte rates above are unchanged;
+the larger relay burst explicitly allows more aggregate traffic over a short
+window. Signed account bursts are still controlled by the account policy.
+
+`--relay-burst-bytes` configures that aggregate burst between 16 KiB and 16 MiB.
+The lower bound accommodates one forwarding quantum; `65536` restores the
+previous aggregate burst for comparisons or rollback. Request buckets allow
+64 per source and 128 per herd. Operators can set `--client-bytes-per-second`,
+`--herd-bytes-per-second`, `--relay-bytes-per-second`,
+`--client-requests-per-second` and `--herd-requests-per-second`. Startup requires
+client byte rate ≤ half the herd rate and herd rate ≤ half the relay rate.
+These are operator resource budgets, not measured network link capacity.
+
+A source can hold at most 64 forwarding requests across herds, and at most
+`min(16, max(1, max_inflight / 4))` on one herd. Each lease lasts from before
+upload collection until its response body completes or is cancelled. The
+normal 64-inflight herd limit and a 4096-request node limit still apply.
+Custom herd limits below four cannot reserve space for several simultaneous
+clients; a one-slot herd can be occupied by one long stream. HTTP/3 performs
+this admission before collecting its upload, with a 120-second upload deadline.
+Admission refusal is 429 with `Retry-After: 1`; established bodies are paced.
+Unknown routing IDs share a bounded destination bucket instead of creating
+attacker-selected entries. Missing peer information shares one source bucket.
+
+Waiting byte grants rotate by source in chunks of at most 16 KiB, rather than
+by socket or number of outstanding requests. A blocked destination does not
+block that source's other eligible destinations. Cancelling or reconnecting
+does not replenish credits. Registries are bounded, retain live entries, and
+expire idle entries only after their buckets naturally refill. Full registries
+refuse new entries instead of evicting active limits. Health, authentication
+and other control routes have their own policies and do not consume forwarding
+budgets.
+
+WebSocket/h2 tunnels reserve connection receive credit for every admitted
+stream and two presence/control requests. Per-stream credit defaults to 1 MiB;
+`--tunnel-stream-window-bytes` accepts 16 KiB–2 MiB and is clamped if needed to
+fit HTTP/2's connection-window limit. Adaptive windows remain disabled so one
+unread response cannot grow past this reservation. Presence is the only sender
+outside forwarding admission; adding another control sender requires reviewing
+the two-stream reserve. Flow credit is not allocated eagerly, but slow peers can
+fill it. At 4096 active responses, 1 MiB per stream permits about 4 GiB of
+response-window buffering across tunnels, in addition to uploads, TLS/HTTP
+buffers and other state. Size memory for active streams, not just idle tunnels.
+Small stream windows also constrain single-stream throughput over high-RTT
+links; the chosen default reached the measured WAN throughput plateau while
+halving the original 2-MiB per-stream credit.
+
+The byte budgets cover application forwarding bodies, not TLS handshakes,
+HTTP headers or unsolicited ingress packets. Provider/edge network defenses
+are still required for transport floods. These controls prevent one observable
+forwarding source from occupying a whole default herd or consuming the node's
+forwarding budget; they do not establish isolation between devices sharing a
+source address, or guarantee a latency SLO under arbitrary distributed load.
 
 ### What to check after a deploy
 
@@ -261,6 +428,48 @@ what the browser's own credential prompt sends, and `curl -u :$TOKEN`), a bare
 `Authorization: Bearer`, or the raw cluster key on `x-aih-cluster` for the mesh
 scripts that already do that.
 
+The herd table and activity chart distinguish lifecycle types from byte classes:
+
+- `real`: the default. Herds need not send a type marker, regardless of age.
+- `scratch`: explicitly opted out with `x-aih-herd-type: scratch` during
+  WebSocket admission, or `herd_type: "scratch"` in the QUIC hello.
+All public herd tunnels require authentication. There is no legacy login
+exemption or legacy herd category. The `legacy` byte class separately describes
+historical unsealed forwarding; current relays refuse it. Old snapshot lifecycle labels load as real while keeping
+their counters; they confer no admission privileges.
+
+Current clients send a type marker only for scratch instances. Non-default
+sockets and `AIHERD_PROXY_CONFIG` overrides detect isolated development/test
+instances; `AIHERD_HERD_TYPE=scratch` explicitly opts out even in a fully
+isolated environment. `AIHERD_HERD_TYPE=real` suppresses automatic scratch
+detection locally and sends no marker. Invalid override values fail startup.
+
+After successful admission the relay stores the scratch marker on the hashed
+herd identity and persists it in the existing v5 stats snapshot. Scratch stays
+marked across reconnects that omit the header, including older clients; a
+`real` header cannot erase that opt-out. These labels affect stats only, not
+authentication, routing, or billing. Old snapshots load without requiring any
+new report from existing installations.
+
+Historical unmarked short runs appear separately as `scratch_candidate: true`:
+24 hours inactive, observed span and sampled uptime each at most 600 seconds,
+and total counted traffic between 1 byte and 128 KiB. The `scratch_candidates`
+summary and candidate column identify these guesses; they never change a
+herd's type or remove it from the real/legacy counts. Hourly charts use current
+classification, not a historical record of type changes.
+
+`herds_retained` counts distinct retained tunnel-secret hashes, excluding
+`(node)`. `herds_by_type` splits those identities by type. `herds_live` counts
+connections currently installed on this relay. `herds_seen` remains a
+historical upper bound: eviction/expiry followed by return can count an
+identity again. Rows for admitted live tunnels stay pinned, preserving counters
+and explicit scratch classification even above 256 connections. Inactive
+history is bounded by 256 rows and the configured retention window; total row
+memory is bounded by admitted live tunnels plus that history. On restart every
+old tunnel is disconnected, so only 256 historical rows are restored, with
+their retained type evidence. Reconnecting tunnels report and pin their type
+again. These counters are not an all-time global installation count.
+
 Both ends count bytes at the same point (`wsio`), so they agree.
 
 | class | what |
@@ -274,6 +483,69 @@ Both ends count bytes at the same point (`wsio`), so they agree.
 An open dashboard streams ~2 MB/minute against ~100 bytes for an ordinary API
 call, and a three-node mesh spends ~1.8 kB/s per node on gossip alone with
 nobody using it. Both numbers are why free-tier hosting is chosen on egress.
+
+### Operator connection reports
+
+From a checkout, with Python 3 and SSH access to the relay and auth host:
+
+```sh
+scripts/aih-herds online
+scripts/aih-herds history --since '7 days ago' --limit 50
+scripts/aih-herds history --since '2026-10-01' --json
+scripts/aih-herds accounts
+scripts/aih-herds accounts --json
+```
+
+`accounts` reads only the auth host and lists every retained account, oldest
+first, without a date cutoff or a requirement for an active enrollment or herd.
+It includes full account IDs, creation times, display names, all stored emails,
+and linked OAuth providers. Multiple identities produce multiple table rows;
+the heading counts distinct accounts. Migrated accounts with no recorded creation
+time show `unknown`. `--json` returns one profile per account with its identities.
+Use `--auth-host`, `--auth-key`, and `--auth-db` to select another auth database. Deleted account
+records cannot be recovered; emails and providers reflect current stored data.
+
+The reports show email, OAuth identity provider, herd hash, transport, connection
+start/end, duration, and status. All displayed times are UTC. Multiple email
+addresses on one account produce multiple rows for that connection; the heading
+counts connections. Unverified emails are labeled. Missing account records,
+missing emails, and unattributed connections are shown explicitly. Accounts are
+joined by ID, never merged by display name or email.
+
+Defaults are `ubuntu@oci01.aiherd.dev` with `~/.ssh/aih-relay`, relay origin
+`https://oci01.aiherd.dev`, and auth host `ubuntu@oci01.aiherd.dev` with
+`~/.ssh/aih-relay` and `/var/lib/aih-auth/auth.sqlite3`. The old Asus database
+is an inactive pre-migration copy and must not be used for current reports.
+Override these with `--relay`, `--relay-key`, `--relay-url`, `--auth-host`,
+`--auth-key`, and `--auth-db` after the subcommand. Both hosts need
+noninteractive sudo: the relay for its service configuration and journal, and
+auth for its protected database. Use `--no-auth-sudo` when querying a database
+owned by the SSH user. Auth queries open SQLite read-only. Stats credentials are derived on
+the relay and never printed or sent to the caller. No deployment is needed to
+use the command against older relay logs.
+
+Online membership comes from live tunnel `transport` values in `/v1/stats`.
+Current relay builds also expose `account`, `connected_at`, and `generation`
+on live rows, and log the account and start time with each tunnel's open/close
+events. The account is taken from the authenticated connection lease. Older
+logs can be joined to an unambiguous nearby admission in the same service
+invocation. Emails and OAuth sources use current auth identity records, rather
+than a historical email snapshot. The historical credential does not identify
+which linked provider was used for every individual sign-in.
+
+History covers retained journal events (30 days by default; `--since` accepts
+journalctl time expressions). Generations are scoped to the service invocation
+so restarts cannot join unrelated periods. A close event without its start can
+supply the start via its recorded timestamp or duration. Missing close events,
+including crashes, remain `end unknown`; missing starts remain `unknown`.
+Cumulative activity/uptime counters are never treated as connection periods.
+Operator cleanup cutoffs in `/var/lib/aih-relay/history-exclusions.json`
+(`{"v":1,"herds":{"<full herd hash>":<Unix cutoff seconds>}}`) suppress journal
+events through the cutoff in these reports. Later authenticated connections of
+the same herd remain visible. This filters operator history; it does not erase
+individual records from the shared system journal.
+The JSON report preserves full herd IDs, account IDs, numeric period endpoints,
+and attribution evidence. It contains no auth tokens or tunnel secrets.
 
 ### Latency, from both sides at once
 
@@ -439,7 +711,7 @@ apart.
 
 ### First: HTTP/3 for client traffic — **built, on by default**
 
-`src/h3.rs`. A `quinn` + `h3` listener on the same address over UDP,
+`proxy/src/h3.rs`. A `quinn` + `h3` listener on the same address over UDP,
 sharing rustls-acme's resolver so there is one certificate, an accept loop
 bridging each request into the same `Router`, and `Alt-Svc: h3=":443"; ma=86400`
 stamped on relay-owned answers beside the version header. No wire change, no

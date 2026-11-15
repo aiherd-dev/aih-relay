@@ -5,8 +5,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY wsio wsio
 COPY ohttpcore ohttpcore
+COPY swarm swarm
+COPY auth auth
+COPY platform platform
+COPY .cargo .cargo
+COPY rust-toolchain.toml rust-toolchain.toml
 RUN mkdir -p /cache
-ENV RUSTFLAGS="-C strip=symbols"
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN cargo build -p aih-relay --release --locked
 
 FROM scratch

@@ -8,6 +8,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
+        run: rustup show active-toolchain
       - run: cargo test --workspace --all-features --locked
+        env:
+          AIHERD_HERD_TYPE: scratch
       - run: cargo build --release --locked -p aih-relay

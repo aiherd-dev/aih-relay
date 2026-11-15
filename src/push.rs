@@ -196,8 +196,13 @@ fn valid(r: &PushReq) -> Result<(), &'static str> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
     };
     match r.platform.as_str() {
-        "ios" if !(r.token.len() == 64 && r.token.chars().all(|c| c.is_ascii_hexdigit())) => {
-            return Err("token: an APNs device token is 64 hex characters")
+        // Apple says token length varies: devices send 32 bytes, simulators 80.
+        "ios"
+            if !((64..=400).contains(&r.token.len())
+                && r.token.len() % 2 == 0
+                && r.token.chars().all(|c| c.is_ascii_hexdigit())) =>
+        {
+            return Err("token: an APNs device token is an even number of hex digits, 64 to 400")
         }
         "ios" if !matches!(r.env.as_str(), "sandbox" | "production") => {
             return Err("env: \"sandbox\" or \"production\" — it picks the APNs host")
@@ -404,6 +409,7 @@ pub async fn serve_push_only(args: Args) -> ! {
             &listen,
             router,
             None,
+            None,
             Default::default(),
             Default::default(),
         )
@@ -569,9 +575,7 @@ impl Apns {
         )
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("tls: {e}"))?
-        .with_root_certificates(tokio_rustls::rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        })
+        .with_root_certificates(aih_swarm::tls::root_store())
         .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec()];
         let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host)
@@ -645,6 +649,7 @@ impl Fcm {
             key: signature::RsaKeyPair::from_pkcs8(&der).ok()?,
             token: tokio::sync::Mutex::new((String::new(), 0)),
             agent: ureq::AgentBuilder::new()
+                .tls_config(aih_swarm::tls::config())
                 .timeout(Duration::from_secs(10))
                 .build(),
         })
@@ -990,7 +995,13 @@ mod tests {
     fn only_a_real_address_gets_through() {
         let bad = |r: &PushReq| valid(r).unwrap_err();
         assert!(valid(&req("ios", &"a".repeat(64))).is_ok());
+        assert!(
+            valid(&req("ios", &"a".repeat(160))).is_ok(),
+            "a simulator's token"
+        );
         assert!(bad(&req("ios", &"a".repeat(63))).starts_with("token:"));
+        assert!(bad(&req("ios", &"a".repeat(161))).starts_with("token:"));
+        assert!(bad(&req("ios", &"a".repeat(402))).starts_with("token:"));
         assert!(
             bad(&req("ios", &"z".repeat(64))).starts_with("token:"),
             "not hex"

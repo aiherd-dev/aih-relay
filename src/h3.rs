@@ -110,6 +110,7 @@ pub async fn serve(
     resolver: Arc<dyn ResolvesServerCert>,
     router: Router,
     tunnel: Option<crate::AppState>,
+    forward_state: Option<crate::AppState>,
     up: Arc<AtomicBool>,
     quic_up: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -146,6 +147,7 @@ pub async fn serve(
     while let Some(incoming) = endpoint.accept().await {
         let router = router.clone();
         let tunnel = tunnel.clone();
+        let forward_state = forward_state.clone();
         tokio::spawn(async move {
             let conn = match incoming.await {
                 Ok(c) => c,
@@ -174,7 +176,7 @@ pub async fn serve(
                     if alpn != Some(b"h3") {
                         warn!(%peer, ?alpn, "quic alpn unreadable; serving h3");
                     }
-                    if let Err(e) = serve_conn(conn, peer, router).await {
+                    if let Err(e) = serve_conn(conn, peer, router, forward_state).await {
                         warn!(%peer, %e, "h3 connection ended");
                     }
                 }
@@ -229,14 +231,16 @@ async fn serve_conn(
     conn: quinn::Connection,
     peer: SocketAddr,
     router: Router,
+    state: Option<crate::AppState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut h3conn = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await?;
     loop {
         match h3conn.accept().await {
             Ok(Some(resolver)) => {
                 let router = router.clone();
+                let state = state.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve_request(resolver, peer, router).await {
+                    if let Err(e) = serve_request(resolver, peer, router, state).await {
                         warn!(%peer, %e, "h3 request failed");
                     }
                 });
@@ -248,48 +252,119 @@ async fn serve_conn(
     }
 }
 
+/// Rejected uploads must release admission independently of a peer's
+/// willingness to read the error response.
+async fn error_response<S>(
+    send: &mut h3::server::RequestStream<S, Bytes>,
+    response: Response<()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        send.send_response(response).await?;
+        send.finish().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await?
+}
+
 async fn serve_request<C>(
     resolver: h3::server::RequestResolver<C, Bytes>,
     peer: SocketAddr,
     mut router: Router,
+    state: Option<crate::AppState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     C: h3::quic::Connection<Bytes>,
     <C as h3::quic::OpenStreams<Bytes>>::BidiStream: h3::quic::BidiStream<Bytes>,
 {
-    let (parts, mut stream) = resolver.resolve_request().await?;
+    let (parts, stream) = resolver.resolve_request().await?;
+    let (mut send, mut recv) = stream.split();
     let (parts, _) = parts.into_parts();
+    let mut request = Request::from_parts(parts, Body::empty());
+    request.extensions_mut().insert(ConnectInfo(peer));
+    *request.version_mut() = Version::HTTP_3;
+    let observation = state
+        .as_ref()
+        .map(|state| crate::RequestObservation::capture(state, &request));
+    let admission = match &state {
+        Some(state) => crate::forwarding_admission(state, &request),
+        None => Ok(None),
+    };
+    let lease = match admission {
+        Ok(lease) => lease,
+        Err(response) => {
+            if response.status() != StatusCode::FORBIDDEN {
+                if let (Some(state), Some(observation)) = (&state, &observation) {
+                    observation.record(&state.stats, response.status());
+                }
+            }
+            let (parts, _) = response.into_parts();
+            drop(recv);
+            drop(request);
+            return error_response(&mut send, Response::from_parts(parts, ())).await;
+        }
+    };
+    if let Some(lease) = &lease {
+        request.extensions_mut().insert(lease.clone());
+    }
+    let (parts, _) = request.into_parts();
 
-    let mut body = Vec::new();
-    let mut too_big = false;
-    while let Some(mut chunk) = stream.recv_data().await? {
-        if body.len() + chunk.remaining() > MAX_BODY {
-            too_big = true;
-            break;
+    // This happens before Router's handler timeout, so bound the upload here
+    // as well. Slow/abandoned bodies must not pin fairness leases indefinitely.
+    // Exclude deliberate credit waits from the deadline; at a small account
+    // share a valid upload can require more than 120 seconds of pacing alone.
+    // The upload future OWNS the receive half: h3-quinn temporarily moves its
+    // RecvStream into a pending read future. Calling stop_sending after timeout
+    // would unwrap a missing stream and panic. Dropping the owned half cancels
+    // that read and lets Quinn stop reception; the send half can still send408.
+    let pacing_clock = lease
+        .as_ref()
+        .map(|lease| lease.pacing_clock())
+        .unwrap_or_default();
+    let upload = pacing_clock
+        .timeout(std::time::Duration::from_secs(120), async move {
+            let mut body = Vec::new();
+            while let Some(mut chunk) = recv.recv_data().await? {
+                if body.len() + chunk.remaining() > MAX_BODY {
+                    return Ok(None);
+                }
+                while chunk.has_remaining() {
+                    let n = chunk.chunk().len();
+                    if let Some(lease) = &lease {
+                        lease.pace(n).await?;
+                    }
+                    body.extend_from_slice(chunk.chunk());
+                    chunk.advance(n);
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(body))
+        })
+        .await;
+    let body = match upload {
+        Ok(Ok(Some(body))) => body,
+        Ok(Err(error)) => {
+            drop(parts);
+            return Err(error);
         }
-        while chunk.has_remaining() {
-            let n = chunk.chunk().len();
-            body.extend_from_slice(chunk.chunk());
-            chunk.advance(n);
+        failure => {
+            let code = if failure.is_err() {
+                StatusCode::REQUEST_TIMEOUT
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            };
+            if let (Some(state), Some(observation)) = (&state, &observation) {
+                observation.record(&state.stats, code);
+            }
+            drop(parts);
+            return error_response(&mut send, Response::builder().status(code).body(())?).await;
         }
-    }
-    if too_big {
-        stream
-            .send_response(
-                Response::builder()
-                    .status(StatusCode::PAYLOAD_TOO_LARGE)
-                    .body(())
-                    .unwrap(),
-            )
-            .await?;
-        return Ok(stream.finish().await?);
-    }
+    };
 
     let resp = dispatch(&mut router, parts, body, peer).await?;
     let (parts, body) = resp.into_parts();
-    stream
-        .send_response(Response::from_parts(parts, ()))
-        .await?;
+    send.send_response(Response::from_parts(parts, ())).await?;
 
     // Frame by frame rather than collected: a chunked OHTTP response and an SSE
     // stream both never end, and collecting either is the same as not sending
@@ -300,7 +375,7 @@ where
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
                     if data.has_remaining() {
-                        stream.send_data(data).await?;
+                        send.send_data(data).await?;
                     }
                 }
             }
@@ -311,7 +386,7 @@ where
             None => break,
         }
     }
-    Ok(stream.finish().await?)
+    Ok(send.finish().await?)
 }
 
 #[cfg(test)]
@@ -422,5 +497,50 @@ mod tests {
     fn alt_svc_names_the_same_port_and_expires() {
         assert!(ALT_SVC.contains("h3=\":443\""));
         assert!(ALT_SVC.contains("ma="));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn h3_upload_pacing_preserves_deadline_for_receiving_client_bytes() {
+        let limiter = crate::fairness::Limiter::new(Default::default());
+        limiter
+            .set_account(
+                "account",
+                &aih_auth::crypto::BandwidthPolicy {
+                    version: 1,
+                    mode: aih_auth::crypto::BandwidthMode::Limited,
+                    bytes_per_second: 1024,
+                    burst_bytes: 64 * 1024,
+                },
+                1,
+            )
+            .unwrap();
+        let lease = limiter
+            .acquire_account(None, "herd".into(), Some("account".into()), 64)
+            .unwrap();
+        let clock = lease.pacing_clock();
+        let before = tokio::time::Instant::now();
+        let upload = async {
+            lease.pace(256 * 1024).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(119)).await;
+        };
+        assert!(clock
+            .timeout(std::time::Duration::from_secs(120), upload)
+            .await
+            .is_ok());
+        assert_eq!(
+            tokio::time::Instant::now() - before,
+            std::time::Duration::from_secs(375)
+        );
+        let before = tokio::time::Instant::now();
+        assert!(clock
+            .timeout(
+                std::time::Duration::from_secs(120),
+                std::future::pending::<()>()
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            tokio::time::Instant::now() - before,
+            std::time::Duration::from_secs(120)
+        );
     }
 }

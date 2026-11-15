@@ -2,7 +2,7 @@
 
 `remote-protocol.md` §4 as it was designed — a stream **per client request** —
 reached by replacing its "WebTransport session" with a second ALPN on the UDP
-socket `src/h3.rs` already binds. The WebSocket carrying h2 stays, as the
+socket `proxy/src/h3.rs` already binds. The WebSocket carrying h2 stays, as the
 path every UDP-hostile network still has, and is what a herd dials first.
 
 This supersedes the costing in `relay-protocol.md` *Second, and much larger: the
@@ -43,7 +43,7 @@ be HTTP: a `u32` length and a JSON object.
 `api` carries what `x-aih-relay-api` carries on the WS handshake, so
 `tunnel.rs`'s existing `relay_api()` compatibility check works unchanged.
 
-**The checks are shared, not re-implemented** (`src/qtunnel.rs`):
+**The checks are shared, not re-implemented** (`proxy/src/qtunnel.rs`):
 
     fn admit(&AppState, peer: SocketAddr, &Hello) -> Result<Admitted, StatusCode>
 
@@ -70,7 +70,7 @@ Wrap each QUIC stream in it. No behaviour change on the WS path.
 
 ### 2. Relay: the ALPN branch
 
-`src/h3.rs`. `serve` takes `tunnel: Option<AppState>` — `None` when
+`proxy/src/h3.rs`. `serve` takes `tunnel: Option<AppState>` — `None` when
 `--disable-quic-tunnel`, and then the ALPN is **not offered at all**, so a herd
 is refused at handshake instead of waiting out a timeout:
 
@@ -189,7 +189,7 @@ column belongs with phase 4, where there is a mixed population to show.
 
 ⚠️ `rustls-ring`, not the default. The herd pins `ring` (`Cargo.toml:74`);
 `aws-lc-rs` in the same graph builds cleanly and then panics at runtime, which
-is the trap `Cargo.toml` documents.
+is the trap `proxy/Cargo.toml:41` documents.
 
 Client config: webpki roots (the same set `tokio-tungstenite` uses), ALPN
 `["aih-tunnel"]`, `keep_alive_interval` 15s, `max_idle_timeout` 30s — the h2
@@ -439,8 +439,7 @@ closed 14:01:06. Inside the 30s advertised, since the timer runs from the last
 packet received rather than from the kill.
 
 ⚠️ **A herd sent SIGTERM is not**, and this cost an hour of confusion. `aih
-serve` shuts down slowly — the ggml teardown, the same one that makes
-`serve_ssh_e2e` look hung — and while it does, its 15s keepalive keeps pinging,
+serve` shuts down slowly — the ggml teardown — and while it does, its 15s keepalive keeps pinging,
 so the relay sees a live peer. Two observed SIGTERM closes took 120s and 198s.
 A tunnel that will not die is this, not a leak. `kill -9` to measure the
 timeout; `grep "quic tunnel ending"` on the herd for what it thought.

@@ -54,7 +54,8 @@ use wsio::sketch::{bucket_index, percentile, Outcome, ALPHA, NB};
 
 /// One week of hourly buckets.
 pub const HOURS: usize = 168;
-/// Bounds memory on a relay serving strangers: ~16 KB per herd.
+/// Inactive history is bounded separately from admitted live tunnels.
+/// A live row (~16 KB) cannot be evicted while its tunnel still serves traffic.
 const MAX_HERDS: usize = 256;
 /// Addresses are the forensic record, so this is far roomier than the herd cap
 /// and the eviction that trims it is age-first. ~100 bytes a row.
@@ -205,11 +206,21 @@ impl Kind {
     pub fn of(method: &str, path: &str) -> Kind {
         match path {
             "/tunnel" => Kind::Tunnel,
-            "/v1/gossip" => Kind::Gossip,
+            "/v1/gossip" | "/v2/gossip" | "/v3/gossip" | "/v3/challenge" | "/v3/policy" => {
+                Kind::Gossip
+            }
             // Meta rather than a kind of its own: it is a relay-owned route
             // that costs nothing, and a new variant changes the shape of the
             // stats file every deployed node already has on disk.
-            "/v1/version" | "/v1/proxies" | "/v1/push/voucher" | "/v1/push" => Kind::Meta,
+            "/v1/version" | "/v1/proxies" | "/v1/push/voucher" | "/v1/push" | "/v3/node" => {
+                Kind::Meta
+            }
+            _ if path.starts_with("/v1/swarm/")
+                || path.starts_with("/v3/releases/")
+                || path.starts_with("/v3/artifacts/") =>
+            {
+                Kind::Meta
+            }
             "/stats" | "/v1/stats" => Kind::Stats,
             _ if path.starts_with("/v1/attach/") => Kind::Attach,
             _ if path.starts_with("/v1/q/") => Kind::Query,
@@ -217,7 +228,12 @@ impl Kind {
             // Meta: it is the same shape of traffic — a signed blob at an id —
             // and a new variant would change the stats file every deployed node
             // already has on disk.
-            _ if path.starts_with("/v1/reg/") || path.starts_with("/v1/box/") => Kind::Reg,
+            _ if path.starts_with("/v1/reg/")
+                || path.starts_with("/v1/box/")
+                || path.starts_with("/v1/loc/") =>
+            {
+                Kind::Reg
+            }
             _ => {
                 let _ = method;
                 Kind::Forward
@@ -329,7 +345,25 @@ impl Hist {
     }
 }
 
+/// A lifecycle label for stats only; never an admission or routing decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HerdType {
+    Scratch,
+    #[serde(alias = "legacy")]
+    Real,
+}
+
+#[derive(Default, Serialize)]
+pub struct HerdCounts {
+    pub scratch: usize,
+    pub real: usize,
+}
+
 struct Herd {
+    /// Runtime only: restored rows are history until their tunnel reconnects.
+    live: bool,
+    reported_type: Option<HerdType>,
     /// Never rolls: [class] = (bytes_in, bytes_out).
     cum: [(u64, u64); NCLASS],
     /// [class][hour % HOURS] = (bytes_in, bytes_out).
@@ -351,6 +385,8 @@ struct Herd {
 impl Herd {
     fn new(hour: u64) -> Herd {
         Herd {
+            live: false,
+            reported_type: None,
             cum: [(0, 0); NCLASS],
             ring: Box::new([[(0, 0); HOURS]; NCLASS]),
             last_hour: hour,
@@ -359,6 +395,26 @@ impl Herd {
             connected_secs: 0,
             legs: Default::default(),
         }
+    }
+
+    fn classification(&self) -> (HerdType, &'static str) {
+        if self.reported_type == Some(HerdType::Scratch) {
+            (HerdType::Scratch, "reported")
+        } else {
+            (HerdType::Real, "default")
+        }
+    }
+
+    fn scratch_candidate(&self, now: u64) -> bool {
+        let bytes = self.cum.iter().fold(0u64, |total, (i, o)| {
+            total.saturating_add(*i).saturating_add(*o)
+        });
+        self.reported_type.is_none()
+            && now.saturating_sub(self.last_seen) >= 86400
+            && self.last_seen.saturating_sub(self.first_seen) <= 600
+            && self.connected_secs <= 600
+            && bytes > 0
+            && bytes <= 128 * 1024
     }
 
     /// Zero every slot we skipped, so a bucket from last week can't read as
@@ -586,6 +642,9 @@ pub struct ClientHourJson {
 
 #[derive(Serialize)]
 pub struct HerdJson {
+    pub herd_type: Option<HerdType>,
+    pub type_source: &'static str,
+    pub scratch_candidate: bool,
     pub id: String,
     pub first_seen: u64,
     pub last_seen: u64,
@@ -595,6 +654,12 @@ pub struct HerdJson {
     /// no connection state and should not start (`docs/quic-tunnel.md`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     pub total_in: u64,
     pub total_out: u64,
     pub classes: Vec<ClassJson>,
@@ -669,6 +734,11 @@ pub struct StatsJson {
     /// by `MAX_HERDS` and later returning is counted twice.
     pub herds_seen: u64,
     pub herds_live: usize,
+    /// Exact distinct identities in the retained rows; excludes node overhead.
+    pub herds_retained: usize,
+    /// Counts over retained rows. Only explicitly marked herds count as scratch.
+    pub herds_by_type: HerdCounts,
+    pub scratch_candidates: usize,
     pub herds: Vec<HerdJson>,
     pub ips: Vec<IpJson>,
     /// Node-wide, oldest to newest, only hours that served a request.
@@ -693,6 +763,8 @@ struct Snap {
 
 #[derive(Serialize, Deserialize)]
 struct HerdSnap {
+    #[serde(default)]
+    reported_type: Option<HerdType>,
     id: String,
     first_seen: u64,
     last_seen: u64,
@@ -754,20 +826,65 @@ impl Stats {
             if key != NODE_KEY {
                 self.herds_seen.fetch_add(1, Ordering::Relaxed);
             }
-            if herds.len() >= MAX_HERDS {
-                // Evict the least recently active rather than refusing to count.
-                if let Some(stale) = herds
-                    .iter()
-                    .min_by_key(|(_, h)| h.last_seen)
-                    .map(|(k, _)| k.clone())
-                {
-                    herds.remove(&stale);
-                }
-            }
+            Self::trim_inactive(herds, MAX_HERDS - 1);
         }
         herds
             .entry(key.to_string())
             .or_insert_with(|| Herd::new(hour))
+    }
+
+    fn trim_inactive(herds: &mut HashMap<String, Herd>, limit: usize) {
+        let mut inactive: Vec<_> = herds
+            .iter()
+            .filter(|(_, h)| !h.live)
+            .map(|(key, h)| (h.last_seen, key.clone()))
+            .collect();
+        if inactive.len() <= limit {
+            return;
+        }
+        inactive.sort_unstable();
+        let remove = inactive.len() - limit;
+        for (_, key) in inactive.into_iter().take(remove) {
+            herds.remove(&key);
+        }
+    }
+
+    /// Called under the tunnel map lock, atomically with generation placement.
+    /// Admission is the bound on live rows; only inactive history is evictable.
+    pub fn connected(&self, key: &str, scratch: bool) {
+        let mut herds = self.herds.lock().unwrap();
+        let row = self.row(&mut herds, key, now_hour());
+        row.live = true;
+        if scratch || row.reported_type == Some(HerdType::Scratch) {
+            row.reported_type = Some(HerdType::Scratch);
+        } else {
+            row.reported_type = Some(HerdType::Real);
+        }
+        row.last_seen = now_secs();
+    }
+
+    /// Only the current tunnel generation may unpin its row.
+    pub fn disconnected(&self, key: &str) {
+        let mut herds = self.herds.lock().unwrap();
+        if let Some(row) = herds.get_mut(key) {
+            row.live = false;
+        }
+        Self::trim_inactive(&mut herds, MAX_HERDS);
+    }
+
+    /// Successful admission defaults to real; a scratch opt-out stays sticky.
+    pub fn report_type(&self, key: &str, value: Option<&str>) {
+        if key == NODE_KEY {
+            return;
+        }
+        let mut herds = self.herds.lock().unwrap();
+        let row = self.row(&mut herds, key, now_hour());
+        if value == Some("scratch") {
+            row.reported_type = Some(HerdType::Scratch);
+        } else if row.reported_type != Some(HerdType::Scratch) {
+            row.reported_type = Some(HerdType::Real);
+        }
+        row.last_seen = now_secs();
     }
 
     pub fn add(&self, key: &str, class: Class, bytes_in: u64, bytes_out: u64) {
@@ -784,7 +901,9 @@ impl Stats {
     pub fn add_connected(&self, key: &str, secs: u64) {
         let hour = now_hour();
         let mut herds = self.herds.lock().unwrap();
-        self.row(&mut herds, key, hour).connected_secs += secs;
+        let row = self.row(&mut herds, key, hour);
+        row.connected_secs += secs;
+        row.last_seen = now_secs();
     }
 
     /// One finished request on one leg. `key` is the herd it belonged to, or
@@ -925,9 +1044,16 @@ impl Stats {
                         });
                     }
                 }
+                let (kind, source) = h.classification();
                 HerdJson {
+                    herd_type: (id != NODE_KEY).then_some(kind),
+                    scratch_candidate: id != NODE_KEY && h.scratch_candidate(now_secs()),
+                    type_source: if id == NODE_KEY { "node" } else { source },
                     // The relay fills this in; `Stats` has no idea.
                     transport: None,
+                    account: None,
+                    connected_at: None,
+                    generation: None,
                     id: id.clone(),
                     first_seen: h.first_seen,
                     last_seen: h.last_seen,
@@ -945,6 +1071,14 @@ impl Stats {
         // `(node)` keeps its row — the bytes are real and worth showing — but it
         // is the relay's own traffic, not a tenant, so it is not a herd.
         let herds_live = out.iter().filter(|h| h.id != NODE_KEY).count();
+        let mut herds_by_type = HerdCounts::default();
+        for h in &out {
+            match h.herd_type {
+                Some(HerdType::Scratch) => herds_by_type.scratch += 1,
+                Some(HerdType::Real) => herds_by_type.real += 1,
+                None => {}
+            }
+        }
         drop(herds);
 
         let (latency, clients, dist) = {
@@ -1043,6 +1177,9 @@ impl Stats {
             retention_days: self.retention_days,
             herds_seen: self.herds_seen.load(Ordering::Relaxed),
             herds_live,
+            herds_retained: herds_live,
+            herds_by_type,
+            scratch_candidates: out.iter().filter(|h| h.scratch_candidate).count(),
             herds: out,
             ips: ip_rows,
             latency,
@@ -1059,7 +1196,7 @@ impl Stats {
         let cutoff = self.cutoff();
         let snap = {
             let mut herds = self.herds.lock().unwrap();
-            herds.retain(|_, h| h.last_seen >= cutoff);
+            herds.retain(|_, h| h.live || h.last_seen >= cutoff);
             let mut ips = self.ips.lock().unwrap();
             ips.retain(|_, r| r.last_seen >= cutoff);
             Snap {
@@ -1068,6 +1205,7 @@ impl Stats {
                 herds: herds
                     .iter()
                     .map(|(id, h)| HerdSnap {
+                        reported_type: h.reported_type,
                         id: id.clone(),
                         first_seen: h.first_seen,
                         last_seen: h.last_seen,
@@ -1140,6 +1278,7 @@ impl Stats {
                     continue;
                 }
                 let mut herd = Herd::new(hour);
+                herd.reported_type = h.reported_type;
                 herd.first_seen = h.first_seen;
                 herd.last_seen = h.last_seen;
                 herd.connected_secs = h.connected_secs;
@@ -1148,6 +1287,9 @@ impl Stats {
                 herd.legs.iter_mut().for_each(Hist::fix_width);
                 herds.insert(h.id, herd);
             }
+            // A process restart ends every old tunnel. Retain bounded history,
+            // preserving its type evidence; reconnects pin their own rows again.
+            Self::trim_inactive(&mut herds, MAX_HERDS);
             let mut ips = stats.ips.lock().unwrap();
             for i in snap.ips {
                 if i.row.last_seen < cutoff {
@@ -1179,6 +1321,97 @@ impl Stats {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn herd_types_preserve_evidence_and_distinct_counts_across_restart() {
+        let s = Stats::default();
+        s.report_type("scratch", Some("scratch"));
+        s.report_type("real", None);
+        s.add("old", Class::Control, 1, 0);
+        s.report_type("real", Some("untrusted arbitrary label"));
+        s.report_type("real", None);
+        s.add(NODE_KEY, Class::Control, 1, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        s.save(&path);
+        let loaded = Stats::load(&path, 90);
+        let snapshot = loaded.snapshot();
+        assert_eq!(snapshot.herds_retained, 3);
+        assert_eq!(snapshot.herds_seen, 3);
+        assert_eq!(snapshot.herds_by_type.scratch, 1);
+        assert_eq!(snapshot.herds_by_type.real, 2);
+        let real = snapshot.herds.iter().find(|h| h.id == "real").unwrap();
+        assert_eq!(real.herd_type, Some(HerdType::Real));
+        assert_eq!(real.type_source, "default");
+        assert!(snapshot
+            .herds
+            .iter()
+            .find(|h| h.id == NODE_KEY)
+            .unwrap()
+            .herd_type
+            .is_none());
+        // Existing v5 files have no marker and must keep all their counters.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for row in raw["herds"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("reported_type");
+        }
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        raw["herds"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|h| h["id"] == "old")
+            .unwrap()["reported_type"] = "legacy".into();
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let old = Stats::load(&path, 90);
+        let snapshot = old.snapshot();
+        assert_eq!(snapshot.herds_retained, 3);
+        assert_eq!(snapshot.herds_by_type.real, 3);
+        let old_row = snapshot.herds.iter().find(|h| h.id == "old").unwrap();
+        assert_eq!(old_row.herd_type, Some(HerdType::Real));
+        assert_eq!(old_row.total_in, 1);
+    }
+
+    #[test]
+    fn historical_candidates_do_not_override_default_real_tunnels() {
+        let now = now_secs();
+        let mut h = Herd::new(now_hour());
+        h.first_seen = now - 90000;
+        h.last_seen = h.first_seen + 85;
+        h.connected_secs = 120;
+        h.cum[Class::OhttpUnary as usize] = (1476, 1558);
+        assert!(h.scratch_candidate(now));
+        assert_eq!(h.classification(), (HerdType::Real, "default"));
+        h.reported_type = Some(HerdType::Scratch);
+        assert_eq!(h.classification(), (HerdType::Scratch, "reported"));
+        assert!(!h.scratch_candidate(now));
+        h.reported_type = None;
+        h.last_seen = now;
+        h.first_seen = now - 85;
+        assert!(!h.scratch_candidate(now));
+        h.first_seen = now - 90000;
+        h.last_seen = h.first_seen + 601;
+        assert!(!h.scratch_candidate(now));
+        h.last_seen = h.first_seen + 85;
+        h.connected_secs = 601;
+        assert!(!h.scratch_candidate(now));
+        h.connected_secs = 120;
+        h.cum[0] = (128 * 1024, 1);
+        assert!(!h.scratch_candidate(now));
+    }
+
+    #[test]
+    fn unmarked_admission_is_real_and_scratch_opt_out_survives_reconnect() {
+        let s = Stats::default();
+        s.report_type("production", None);
+        s.report_type("test", Some("scratch"));
+        s.report_type("test", None);
+        s.report_type("test", Some("real"));
+        let snap = s.snapshot();
+        assert_eq!(snap.herds_by_type.real, 1);
+        assert_eq!(snap.herds_by_type.scratch, 1);
+    }
+
     use super::*;
 
     fn ip(s: &str) -> IpAddr {
@@ -1300,6 +1533,88 @@ mod tests {
         // Every one of them was still counted as a herd that existed.
         assert_eq!(s.snapshot().herds_seen as usize, MAX_HERDS + 10);
         assert!(s.snapshot().herds_seen as usize >= s.snapshot().herds_live);
+    }
+
+    #[test]
+    fn live_rows_keep_counters_and_scratch_evidence_past_history_capacity() {
+        let s = Stats::default();
+        for i in 0..1024 {
+            s.connected(&format!("live{i}"), true);
+        }
+        for _ in 0..3 {
+            for i in 0..1024 {
+                let key = format!("live{i}");
+                s.add(&key, Class::Control, 1, 2);
+                s.add_connected(&key, 60);
+            }
+        }
+        let snap = s.snapshot();
+        assert_eq!(snap.herds.len(), 1024);
+        assert_eq!(snap.herds_seen, 1024);
+        assert_eq!(snap.herds_by_type.scratch, 1024);
+        assert!(snap.herds.iter().all(|h| h.type_source == "reported"
+            && h.total_in == 3
+            && h.total_out == 6
+            && h.connected_secs == 180));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        s.save(&path);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["herds"].as_array().unwrap().len(), 1024);
+        assert!(raw["herds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["reported_type"] == "scratch"));
+        let restored = Stats::load(&path, 90);
+        assert_eq!(restored.snapshot().herds.len(), MAX_HERDS);
+        assert_eq!(restored.snapshot().herds_by_type.scratch, MAX_HERDS);
+        assert!(restored.herds.lock().unwrap().values().all(|h| !h.live));
+
+        for i in 0..MAX_HERDS + 10 {
+            s.add(&format!("history{i}"), Class::Control, 1, 1);
+        }
+        assert_eq!(s.snapshot().herds.len(), 1024 + MAX_HERDS);
+        assert_eq!(s.snapshot().herds_by_type.scratch, 1024);
+        for i in 0..1024 {
+            s.disconnected(&format!("live{i}"));
+        }
+        assert_eq!(s.snapshot().herds.len(), MAX_HERDS);
+    }
+
+    #[test]
+    fn pin_recovers_explicit_type_after_handshake_history_was_evicted() {
+        let s = Stats::default();
+        s.report_type("pending", Some("scratch"));
+        s.herds
+            .lock()
+            .unwrap()
+            .get_mut("pending")
+            .unwrap()
+            .last_seen = 1;
+        for i in 0..MAX_HERDS {
+            s.add(&format!("history{i}"), Class::Control, 1, 1);
+        }
+        assert!(!s.herds.lock().unwrap().contains_key("pending"));
+        s.connected("pending", true);
+        s.connected("pending", false);
+        s.report_type("pending", Some("real"));
+        let snap = s.snapshot();
+        let row = snap.herds.iter().find(|h| h.id == "pending").unwrap();
+        assert_eq!(row.herd_type, Some(HerdType::Scratch));
+        assert_eq!(row.type_source, "reported");
+    }
+
+    #[test]
+    fn retention_never_drops_a_pinned_live_row() {
+        let s = Stats::new(0);
+        s.connected("live", true);
+        s.herds.lock().unwrap().get_mut("live").unwrap().last_seen = 1;
+        let dir = tempfile::tempdir().unwrap();
+        s.save(&dir.path().join("stats.json"));
+        assert!(s.herds.lock().unwrap().get("live").unwrap().live);
     }
 
     /// The percentile has to come off the merged histogram, so a herd's p99
@@ -1589,6 +1904,7 @@ mod tests {
         for (path, want) in [
             ("/tunnel", Kind::Tunnel),
             ("/v1/gossip", Kind::Gossip),
+            ("/v2/gossip", Kind::Gossip),
             ("/v1/version", Kind::Meta),
             ("/v1/proxies", Kind::Meta),
             ("/stats", Kind::Stats),
@@ -1597,6 +1913,8 @@ mod tests {
             ("/v1/q/abc", Kind::Query),
             ("/v1/reg/abc", Kind::Reg),
             ("/v1/box/abc", Kind::Reg),
+            ("/v1/loc/abc", Kind::Reg),
+            ("/v1/swarm/abc", Kind::Meta),
             ("/api/tty/list", Kind::Forward),
             ("/", Kind::Forward),
             ("/v1/nonsense", Kind::Forward),
@@ -1715,12 +2033,9 @@ mod tests {
         s.save(&path);
         // now_secs() has moved on by the time load reads it, or it has not; the
         // guarantee that matters is that nothing older than the cutoff loads.
-        // Capture the lower bound before load so crossing a wall-clock second
-        // between loading and asserting cannot make a valid row fail the test.
-        let cutoff = s.cutoff();
         let back = Stats::load(&path, 0);
         for r in back.snapshot().ips {
-            assert!(r.last_seen >= cutoff, "{} outlived retention", r.ip);
+            assert!(r.last_seen >= back.cutoff(), "{} outlived retention", r.ip);
         }
         std::fs::remove_dir_all(&dir).ok();
     }

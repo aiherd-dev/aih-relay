@@ -48,20 +48,11 @@ believe it works; forced-upgrade UX is the trigger to add it.
 
 Both apps take their build from `git rev-list --count HEAD` at build time, and
 nothing recorded what was last shipped — so the fields are filled where the
-numbers are actually known: `release-mobile.py` signs a new notice after both
-uploads succeed (`ios`, `android`, and `latest` from `Cargo.toml`), bumps
-`seq`, and prints the one command that publishes it. Pushing stays manual,
-because it is a push to another repo. A field someone has to remember to fill
-is a field that is wrong.
-
-⚠️ **`latest` is the cask's version and that script does not ship the cask.**
-It writes it because today the phones and the mac go out together from one
-version in `Cargo.toml`, and because both phone tracks are internal — Play's
-internal testing and TestFlight, no public release to contradict. Two things
-make it wrong, and either one means moving `latest` to `release.sh` and leaving
-only the build numbers here: the two stopping moving together, or a real public
-mobile release, after which a test upload would be telling the public to
-upgrade to a build only testers can install. Tracked in `~/tasks/tasks.md`.
+numbers are actually known: the release scripts sign a new notice after the
+release succeeds (`ios` and `android` after both mobile uploads;
+`latest` after the mac/cask release), bump `seq`, and publish the source and
+website copies together. A field someone has to remember to fill is a field
+that is wrong.
 
 It needs the offline key on the machine and a built `seedsign`; without either
 it says so and names the build, rather than failing a release that already
@@ -74,9 +65,9 @@ One pure function per platform (`ios/Sources/BuildState.swift`,
 
 | | |
 |---|---|
-| ours `<` latest | **asks**: a dismissible banner, "Build N is out — update this app" |
+| ours `<` latest | **asks**: a banner with no dismiss, "Build N is out — update this app", tapping it opens TestFlight / Play |
 | ours `>` latest | **states**: `test build N`, small, top-left, nothing to dismiss |
-| equal, or no number | silent |
+| equal, or no number | silent — unless the notice carries a line of its own, which lands in the same banner |
 
 Asynchronous by construction: the numbers ride `/api/herd`, which both apps
 already fetch in a detached task once the stream is live, so no launch and no
@@ -160,7 +151,7 @@ So `AppModel.appBehind` compares `latest` against the bundle's own
 `CFBundleShortVersionString` — a twin of `newer` here, held to its cases by
 `NoticeVersionTests`, and never firing on bundle.sh's `0.0.0` default the way
 the phones never fire on a build of 1. That verdict, not the herd's, is what
-raises the loud filled banner, because `brew upgrade --cask aiherd` is a thing
+raises the loud filled banner, because `brew update && brew upgrade --cask aiherd-dev/aiherd/aiherd` is a thing
 you do to *this* machine. That also costs no
 `ohttpffi`/wasm export, which is what would have staled the xcframework and
 `jniLibs`.
@@ -197,10 +188,14 @@ Where it comes out:
 | `/api/herd` | `notice`, next to `api` — both phones already call it |
 | the event stream | a latched `notice` event, like `cmux_outdated`, for the dashboard and the mac app, which do not |
 
-Each client formats one line and offers a dismiss (`noticeLine`, four lines in
-each of TypeScript, Swift and Kotlin) — the mac's says `brew upgrade --cask
-aiherd`, because the mac is what the cask installs. A `text` with no newer
-`latest` still shows: advice is not always about a version.
+Each client formats one line (`noticeLine`, four lines in each of TypeScript,
+Swift and Kotlin) — the mac's says `brew update && brew upgrade --cask aiherd-dev/aiherd/aiherd`, because the
+mac is what the cask installs. A `text` with no newer `latest` still shows:
+advice is not always about a version. On the phones it is not a bar of its own:
+it is the same `UpdateBanner` the build comparison raises, below it in
+precedence, so there is one yellow line and it always goes to the store. The
+dismiss went with that — a notice you closed once is a notice you never read.
+The web and the mac keep theirs.
 
 This moves the daily outbound request from four clients to `aih serve`, which
 already fetches model weights and dials relays. No identifiers, no query
@@ -209,10 +204,13 @@ string, nothing that distinguishes one install from another.
 ## The wire contract, and refusing a herd
 
 The same `/api/herd` now carries `api`: the id of the wire contract the herd
-speaks. `./generate-types.sh` hashes the three generated type files and writes
-that hash into all four languages — `src/wire.rs`, `generated.ts`,
-`Generated.swift`, `Generated.kt` — so they cannot drift, and no one has to
-remember to bump anything. A mismatch is a **refusal**: both phones stop the
+speaks: a number set by hand in `./generate-types.sh`, which writes it into all
+four languages — `src/wire.rs`, `generated.ts`, `Generated.swift`,
+`Generated.kt` — so they cannot drift. It started as a hash of the generated
+files, which moved on every additive change and so refused herds a client could
+read perfectly well; now it moves only for a change an installed client cannot
+decode (a field removed, renamed or retyped, or a new one with no default), and
+new fields stay optional or defaulted. A mismatch is a **refusal**: both phones stop the
 session and show a dead end with the notice's own advice on it, rather than a
 grid that looks healthy while silently missing whatever fields moved. An absent
 `api` (a herd too old to send one) is as unequal as any other value.
@@ -227,16 +225,16 @@ flag day in both directions — a new app refuses every 0.4.28 herd (no `api`
 field), and an old app on a new herd keeps its old half-working behaviour until
 it is updated. Ship the herd first.
 
-The mac app already had this check by another road — `wireMismatch`, against the
-hash `build.rs` stamps into its Info.plist — and keeps it; a phone cannot use
-that one, since it ships through TestFlight rather than beside the binary.
+The mac app reads the same number off the `version` event (`{describe}+{contract}`)
+and compares it with AiherdKit's copy, as `wireMismatch`.
 
 ## Testing it occasionally
 
 Three levels, none of them a new harness:
 
-- `seedsign verify-notice frontend/public/notice.json` — by hand, at publish
-  time. Signing is `seedsign sign-notice <keyfile> <seq> <body.json>`.
+- `publish-notice.py` signs and publishes the notice after a release;
+  `seedsign verify-notice frontend/public/notice.json` remains the manual
+  verification command. Signing is `seedsign sign-notice <keyfile> <seq> <body.json>`.
 - A unit test in `ohttpcore/src/seed.rs` mirroring `shipped_seed_verifies`:
   the shipped `frontend/public/notice.json` must verify under the baked-in key. That is the drift guard
   between the document and `SEED_PUBKEY`, and it fails the build, not the

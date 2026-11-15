@@ -1,0 +1,16 @@
+{
+  "github": {
+    "client_id": "YOUR_GITHUB_OAUTH_CLIENT_ID",
+    "client_secret": "YOUR_GITHUB_OAUTH_CLIENT_SECRET"
+  },
+  "google": {
+    "client_id": "YOUR_GOOGLE_WEB_CLIENT_ID",
+    "client_secret": "YOUR_GOOGLE_CLIENT_SECRET"
+  },
+  "apple": {
+    "client_id": "YOUR_APPLE_SERVICES_ID",
+    "team_id": "YOUR_APPLE_TEAM_ID",
+    "key_id": "YOUR_APPLE_KEY_ID",
+    "private_key_file": "/absolute/private/path/AuthKey.p8"
+  }
+}

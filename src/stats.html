@@ -181,7 +181,11 @@ const totalOut = D.herds.reduce((a, h) => a + h.total_out, 0);
 const reqs = D.ips.reduce((a, r) => a + r.kinds.reduce((b, k) => b + k.count, 0), 0);
 const distinct = new Set(D.ips.map(r => r.ip)).size;
 document.getElementById('tiles').innerHTML = [
-  ['herds seen', fmt.format(D.herds_seen)],
+  ['distinct herds retained', fmt.format(D.herds_retained)],
+  ['herds seen (upper bound)', fmt.format(D.herds_seen)],
+  ['scratch herds', fmt.format(D.herds_by_type.scratch)],
+  ['historical scratch candidates', fmt.format(D.scratch_candidates)],
+  ['real herds', fmt.format(D.herds_by_type.real)],
   ['herds live', fmt.format(D.herds_live)],
   ['addresses', fmt.format(distinct)],
   ['egress', bytes(totalOut)],
@@ -247,10 +251,14 @@ document.getElementById('alphanote').textContent =
   const perHour = new Map();
   for (const h of D.herds) {
     if (h.id === '(node)') continue;
-    for (const r of h.hourly) perHour.set(r.hour, (perHour.get(r.hour) || 0) + 1);
+    for (const r of h.hourly) {
+      const counts = perHour.get(r.hour) || { scratch: 0, real: 0 };
+      counts[h.herd_type]++;
+      perHour.set(r.hour, counts);
+    }
   }
   const herdRows = [...perHour.entries()]
-    .map(([hour, herds]) => ({ hour, herds })).sort((a, b) => a.hour - b.hour);
+    .map(([hour, counts]) => ({ hour, ...counts })).sort((a, b) => a.hour - b.hour);
   const axis = hourAxis(D.clients, herdRows);
   if (!axis.length) nothingYet('clients', 'Clients per hour',
     'No client has reached this relay in the last week.');
@@ -264,11 +272,11 @@ document.getElementById('alphanote').textContent =
           data: align(axis, D.clients, r => r.clients),
           backgroundColor: col('--alt'),
         },
-        {
-          label: 'active herds',
-          data: align(axis, herdRows, r => r.herds),
-          backgroundColor: col('--out'),
-        },
+        ...['scratch', 'real'].map((kind, i) => ({
+          label: kind + ' herds',
+          data: align(axis, herdRows, r => r[kind]),
+          backgroundColor: [col('--in'), col('--out')][i],
+        })),
       ],
     },
     options: {
@@ -355,6 +363,16 @@ if (!D.latency.length) {
   });
 }
 
+// Classification is independent of admission and of the legacy byte class.
+const typeNote = document.createElement('p');
+typeNote.className = 'note';
+typeNote.textContent = 'Accepted tunnels are real by default; only an explicit scratch marker opts out. ' +
+  'Every public tunnel requires login. Historical scratch candidates ' +
+  'were seen for at most 10 minutes, with at most 10 minutes sampled uptime and 128 KiB traffic, ' +
+  'quiet for at least a day. Candidates do not change the herd type. ' +
+  'Counts cover retained identities; seen is a historical upper bound. Live means connected now.';
+document.getElementById('herds').parentElement.before(typeNote);
+
 // ---- tables -------------------------------------------------------------
 function table(el, cols, rows, empty) {
   if (!rows.length) {
@@ -371,6 +389,9 @@ function table(el, cols, rows, empty) {
 
 table(document.getElementById('herds'), [
   { h: 'id', mono: 1, f: h => h.id === '(node)' ? '(node)' : h.id.slice(0, 12) },
+  { h: 'type', f: h => h.herd_type || 'node' },
+  { h: 'evidence', f: h => h.type_source.replaceAll('_', ' ') },
+  { h: 'scratch candidate', f: h => h.scratch_candidate ? 'historical short run' : '—' },
   { h: 'first seen', f: h => ago(h.first_seen) },
   { h: 'last seen', f: h => ago(h.last_seen) },
   { h: 'connected', f: h => dur(h.connected_secs) },

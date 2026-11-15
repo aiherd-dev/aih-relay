@@ -2,8 +2,6 @@
 name = "aih-ohttp"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
-repository = "https://github.com/aiherd-dev/aih-relay"
 description = "OHTTP (RFC 9458, mode_psk) key schedule, records, and encapsulation shared by aih and aih-relay"
 
 [dependencies]
@@ -11,8 +9,12 @@ hpke = { version = "0.14", default-features = false, features = ["alloc", "x2551
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 hkdf = "0.12"
 sha2 = "0.10"
-# RustCrypto aes-gcm runtime-detects AES-NI / ARMv8-CE; every device the
-# clients target has the silicon, so the hardware path is the only real path.
+# ⚠️ RustCrypto runtime-detects AES-NI on x86 but **not** ARMv8-CE: the `aes`
+# 0.8 backend for aarch64 is behind `--cfg aes_armv8`, which .cargo/config.toml
+# supplies. Without it every phone, every Apple silicon Mac and the relay fall
+# back to the portable software AES — measured at 208 MB/s against 781 with the
+# flag (`cargo test --release -p aih-ohttp --test chunk_throughput`).
+# 0.11 is not a bump away: it moves to hybrid_array and does not match `hpke`.
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
 # RFC 9292, the inner encoding OHTTP seals. Pure Rust (thiserror only),
 # so it crosses to iOS and Android as cleanly as the rest of this crate.

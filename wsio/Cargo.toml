@@ -2,8 +2,6 @@
 name = "wsio"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
-repository = "https://github.com/aiherd-dev/aih-relay"
 description = "AsyncRead/AsyncWrite over a WebSocket message stream, for the aih tunnel"
 
 [dependencies]

@@ -146,7 +146,7 @@ mod tests {
         assert!(body["latest"].as_str().is_some());
     }
 
-    /// The shipped seed.json (tests/fixtures/, snapshotted from the
+    /// The shipped seed.json (frontend/public/, copied verbatim into every
     /// client's builtin constant) must verify under the baked-in key — this is
     /// the drift guard between the file and SEED_PUBKEY.
     #[test]

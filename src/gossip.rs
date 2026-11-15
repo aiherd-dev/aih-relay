@@ -28,6 +28,8 @@ pub struct KvEntry {
 /// (kv filtered down to what the receiver lacks).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
     pub node_id: String,
     /// Boot time in ms; a restart outranks every stale version counter.
     pub incarnation: u64,
@@ -48,7 +50,20 @@ pub struct DigestRow {
     pub max_version: u64,
 }
 
+/// Heartbeat-only advancement for a document already held by the receiver.
+/// `base_version` is the newest KV version, including tombstones: without it,
+/// a lost data delta followed by a pulse could permanently hide a mutation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pulse {
+    pub node_id: String,
+    pub incarnation: u64,
+    pub base_version: u64,
+    pub max_version: u64,
+    pub heartbeat: u64,
+}
+
 pub struct Cluster {
+    admission: Option<std::sync::Arc<crate::admission::Runtime>>,
     pub self_id: String,
     docs: HashMap<String, NodeDoc>,
     last_heard: HashMap<String, Instant>,
@@ -71,6 +86,7 @@ impl Cluster {
     pub fn new(url: &str, ip: &str) -> Self {
         let self_id = sha256_hex(url.as_bytes())[..16].to_string();
         let doc = NodeDoc {
+            certificate: None,
             node_id: self_id.clone(),
             incarnation: now_ms(),
             url: url.to_string(),
@@ -82,10 +98,23 @@ impl Cluster {
         let mut docs = HashMap::new();
         docs.insert(self_id.clone(), doc);
         Cluster {
+            admission: None,
             self_id,
             docs,
             last_heard: HashMap::new(),
         }
+    }
+
+    pub fn admitted(url: &str, admission: std::sync::Arc<crate::admission::Runtime>) -> Self {
+        let mut cluster = Self::new(url, "");
+        let mut doc = cluster.docs.remove(&cluster.self_id).unwrap();
+        doc.node_id = admission.node_id.clone();
+        doc.incarnation = admission.incarnation;
+        doc.certificate = Some(aih_swarm::admission::hex(&admission.certificate));
+        cluster.self_id = doc.node_id.clone();
+        cluster.docs.insert(doc.node_id.clone(), doc);
+        cluster.admission = Some(admission);
+        cluster
     }
 
     fn me(&mut self) -> &mut NodeDoc {
@@ -130,6 +159,7 @@ impl Cluster {
     pub fn digest(&self) -> Vec<DigestRow> {
         self.docs
             .values()
+            .filter(|d| self.admission.as_ref().is_none_or(|a| a.valid_doc(d)))
             .map(|d| DigestRow {
                 node_id: d.node_id.clone(),
                 incarnation: d.incarnation,
@@ -146,6 +176,7 @@ impl Cluster {
             .collect();
         self.docs
             .values()
+            .filter(|d| self.admission.as_ref().is_none_or(|a| a.valid_doc(d)))
             .filter_map(|d| match peer.get(d.node_id.as_str()) {
                 None => Some(d.clone()),
                 Some(&(inc, _)) if inc < d.incarnation => Some(d.clone()),
@@ -157,6 +188,69 @@ impl Cluster {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Legacy peers receive complete deltas. An explicitly capable peer can
+    /// receive just a pulse when its digest proves it already has every KV.
+    pub fn delta_with_pulses(
+        &self,
+        peer: &[DigestRow],
+        capable: bool,
+    ) -> (Vec<NodeDoc>, Vec<Pulse>) {
+        let mut docs = Vec::new();
+        let mut pulses = Vec::new();
+        let known: HashMap<_, _> = peer.iter().map(|row| (row.node_id.as_str(), row)).collect();
+        for doc in self.delta_for(peer) {
+            if capable
+                && doc.kv.is_empty()
+                && known
+                    .get(doc.node_id.as_str())
+                    .is_some_and(|row| row.incarnation == doc.incarnation)
+            {
+                let base_version = self.docs[&doc.node_id]
+                    .kv
+                    .values()
+                    .map(|kv| kv.version)
+                    .max()
+                    .unwrap_or(0);
+                pulses.push(Pulse {
+                    node_id: doc.node_id,
+                    incarnation: doc.incarnation,
+                    base_version,
+                    max_version: doc.max_version,
+                    heartbeat: doc.heartbeat,
+                });
+            } else {
+                docs.push(doc);
+            }
+        }
+        (docs, pulses)
+    }
+
+    pub fn apply_pulses(&mut self, pulses: Vec<Pulse>) {
+        for pulse in pulses {
+            if pulse.node_id == self.self_id {
+                continue;
+            }
+            let Some(doc) = self.docs.get_mut(&pulse.node_id) else {
+                continue;
+            };
+            if self.admission.as_ref().is_some_and(|a| !a.valid_doc(doc)) {
+                continue;
+            }
+            if doc.incarnation != pulse.incarnation
+                || doc.max_version < pulse.base_version
+                || pulse.base_version > pulse.max_version
+                || pulse.heartbeat > pulse.max_version
+                || pulse.max_version <= doc.max_version
+                || pulse.heartbeat < doc.heartbeat
+            {
+                continue;
+            }
+            doc.max_version = pulse.max_version;
+            doc.heartbeat = pulse.heartbeat;
+            self.last_heard.insert(pulse.node_id, Instant::now());
+        }
     }
 
     pub fn apply(&mut self, delta: Vec<NodeDoc>) {
@@ -182,6 +276,7 @@ impl Cluster {
                     cur.max_version = d.max_version;
                     cur.url = d.url.clone();
                     cur.ip = d.ip.clone();
+                    cur.certificate = d.certificate.clone();
                     for (k, e) in d.kv {
                         if cur.kv.get(&k).is_none_or(|c| e.version > c.version) {
                             cur.kv.insert(k, e);
@@ -201,11 +296,12 @@ impl Cluster {
         self.docs
             .values()
             .filter(|d| {
-                d.node_id == self.self_id
-                    || self
-                        .last_heard
-                        .get(&d.node_id)
-                        .is_some_and(|t| t.elapsed() < DOWN_AFTER)
+                self.admission.as_ref().is_none_or(|a| a.valid_doc(d))
+                    && (d.node_id == self.self_id
+                        || self
+                            .last_heard
+                            .get(&d.node_id)
+                            .is_some_and(|t| t.elapsed() < DOWN_AFTER))
             })
             .collect()
     }
@@ -230,6 +326,104 @@ mod tests {
         let synack_digest = b.digest();
         a.apply(synack_delta);
         b.apply(a.delta_for(&synack_digest));
+    }
+
+    #[test]
+    fn negotiated_pulses_preserve_records_and_tombstones() {
+        let mut a = Cluster::new("http://a", "");
+        let mut b = Cluster::new("http://b", "");
+        a.set("reg/live", Some("1".into()));
+        a.set("reg/gone", None);
+        sync(&mut a, &mut b);
+        a.bump_heartbeat();
+        let digest = b.digest();
+        let (docs, pulses) = a.delta_with_pulses(&digest, true);
+        assert!(docs.is_empty());
+        assert_eq!(pulses.len(), 1);
+        assert_eq!(pulses[0].base_version, 2);
+        assert!(!a.delta_with_pulses(&digest, false).0.is_empty());
+        b.apply_pulses(pulses);
+        assert!(b.owner_of("reg/live").is_some());
+        assert!(b.owner_of("reg/gone").is_none());
+        assert_eq!(
+            b.docs[&a.self_id].max_version,
+            a.docs[&a.self_id].max_version
+        );
+    }
+
+    #[test]
+    fn pulse_cannot_skip_a_missing_mutation_and_next_digest_repairs_it() {
+        let mut a = Cluster::new("http://a", "");
+        let mut b = Cluster::new("http://b", "");
+        let mut c = Cluster::new("http://c", "");
+        a.set("reg/x", Some("1".into()));
+        sync(&mut a, &mut b);
+        sync(&mut a, &mut c);
+        a.set("reg/x", None);
+        sync(&mut a, &mut c); // B misses the tombstone.
+        a.bump_heartbeat();
+        let (docs, pulses) = a.delta_with_pulses(&c.digest(), true);
+        assert!(docs.is_empty());
+        b.apply_pulses(pulses); // Delivered against the wrong/stale base.
+        assert!(b.owner_of("reg/x").is_some());
+        let (repair, pulses) = a.delta_with_pulses(&b.digest(), true);
+        assert!(!repair.is_empty());
+        assert!(pulses.is_empty());
+        b.apply(repair);
+        assert!(b.owner_of("reg/x").is_none());
+    }
+
+    #[test]
+    fn pulses_do_not_create_nodes_cross_incarnations_or_refresh_stale_liveness() {
+        let mut a = Cluster::new("http://a", "");
+        let mut b = Cluster::new("http://b", "");
+        sync(&mut a, &mut b);
+        a.bump_heartbeat();
+        let (_, pulses) = a.delta_with_pulses(&b.digest(), true);
+        let mut empty = Cluster::new("http://empty", "");
+        empty.apply_pulses(pulses.clone());
+        assert_eq!(empty.docs.len(), 1);
+        let mut wrong = pulses.clone();
+        wrong[0].incarnation += 1;
+        b.apply_pulses(wrong);
+        assert_eq!(b.docs[&a.self_id].heartbeat, 0);
+        b.apply_pulses(pulses.clone());
+        b.last_heard.insert(
+            a.self_id.clone(),
+            Instant::now() - DOWN_AFTER - Duration::from_secs(1),
+        );
+        b.apply_pulses(pulses);
+        assert_eq!(
+            b.alive().len(),
+            1,
+            "a replay must not revive an expired peer"
+        );
+        let own = b.docs[&b.self_id].clone();
+        b.apply_pulses(vec![Pulse {
+            node_id: own.node_id,
+            incarnation: own.incarnation,
+            base_version: 0,
+            max_version: 100,
+            heartbeat: 100,
+        }]);
+        assert_eq!(b.docs[&b.self_id].max_version, 0);
+    }
+
+    #[test]
+    fn restarted_receiver_requires_a_full_document() {
+        let mut a = Cluster::new("http://a", "");
+        let mut b = Cluster::new("http://b", "");
+        a.set("reg/x", Some("1".into()));
+        sync(&mut a, &mut b);
+        a.bump_heartbeat();
+        let (_, pulses) = a.delta_with_pulses(&b.digest(), true);
+        let mut restarted = Cluster::new("http://b", "");
+        restarted.apply_pulses(pulses);
+        assert!(restarted.owner_of("reg/x").is_none());
+        let (docs, pulses) = a.delta_with_pulses(&restarted.digest(), true);
+        assert!(pulses.is_empty());
+        restarted.apply(docs);
+        assert!(restarted.owner_of("reg/x").is_some());
     }
 
     #[test]
