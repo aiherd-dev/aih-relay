@@ -13,6 +13,8 @@ use std::{
 
 const USAGE: &str = "usage:
   aih-swarm-admin keygen <private-key-file>
+  aih-swarm-admin validate-profile <org-swarm.json>
+  aih-swarm-admin pinned-genesis <out.json> <name> <tailnet-suffix|-> <origin> <relay-key-file> [<origin> <relay-key-file> ...]
   aih-swarm-admin issue-node <genesis> <root-key-file> <body.json> <certificate.bin>
   aih-swarm-admin issue-revocations <genesis> <root-key-file> <body.json> <revocations.bin>
   aih-swarm-admin issue-release <genesis> <release-key-file> <body.json> <release.bin>
@@ -67,6 +69,13 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 fn run(args: &[String]) -> Result<serde_json::Value, String> {
     match args.first().map(String::as_str) {
+        Some("validate-profile") if args.len() == 2 => {
+            let swarm = Swarm::load(Path::new(&args[1]))?;
+            if !swarm.pinned() {
+                return Err("an organization profile requires genesis version 3".into());
+            }
+            Ok(serde_json::json!({"swarm": swarm.id}))
+        }
         Some("keygen") if args.len() == 2 => {
             let path = absolute(&args[1])?;
             aih_platform::private_dir(path.parent().ok_or("key has no parent")?)
@@ -83,6 +92,32 @@ fn run(args: &[String]) -> Result<serde_json::Value, String> {
             Ok(
                 serde_json::json!({"public_key": admission::hex(key.verifying_key().as_bytes()), "key_path": path}),
             )
+        }
+        Some("pinned-genesis") if args.len() >= 6 && args.len() % 2 == 0 => {
+            let out = absolute(&args[1])?;
+            let mut bootstrap = Vec::new();
+            let mut relay_keys = Vec::new();
+            for pair in args[4..].chunks(2) {
+                bootstrap.push(pair[0].clone());
+                let key = load_key(&absolute(&pair[1])?)?;
+                relay_keys.push(admission::hex(key.verifying_key().as_bytes()));
+            }
+            let mut doc = serde_json::json!({
+                "version": 3,
+                "name": args[2],
+                "local_only": bootstrap.iter().all(|o| o.starts_with("http://")),
+                "bootstrap": bootstrap,
+                "relay_keys": relay_keys,
+                "auth": "tailnet",
+                "push": "off",
+            });
+            if args[3] != "-" {
+                doc["network"] = serde_json::json!({ "tailscale": args[3] });
+            }
+            let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+            let swarm = Swarm::from_bytes(&bytes)?;
+            std::fs::write(&out, &bytes).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"swarm": swarm.id, "relay_keys": relay_keys, "path": out}))
         }
         Some(command @ ("issue-node" | "issue-revocations" | "issue-release"))
             if args.len() == 5 =>

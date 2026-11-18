@@ -497,4 +497,5 @@ mod tests;
 #[cfg(feature = "storage")]
 pub mod store;
 
+pub mod pinned;
 pub mod probe;

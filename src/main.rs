@@ -25,6 +25,7 @@ mod gossip;
 mod gossip_wire;
 mod h3;
 mod peers;
+mod pinned;
 mod presence;
 mod push;
 mod qtunnel;
@@ -686,7 +687,9 @@ async fn main() {
             );
             std::process::exit(2);
         }
-        peers.extend(swarm.genesis.bootstrap.clone());
+        if !swarm.pinned() {
+            peers.extend(swarm.genesis.bootstrap.clone());
+        }
         for url in peers.iter().chain(args.advertise.iter()) {
             if let Err(e) = swarm.endpoint(url) {
                 eprintln!("invalid swarm endpoint {url}: {e}");
@@ -694,6 +697,31 @@ async fn main() {
             }
         }
         info!(swarm = %swarm.id, "explicit swarm selected");
+    }
+    let pinned_swarm = swarm.as_ref().filter(|s| s.pinned());
+    if let Some(swarm) = pinned_swarm {
+        let started = pinned::check_flags(&pinned::Flags {
+            anonymous_loopback: args.allow_anonymous_loopback,
+            tailnet: swarm.tailnet().is_some(),
+            quic_disabled: args.disable_quic_tunnel,
+            peers: args.peer.len(),
+            admission_options: args.node_certificate.is_some()
+                || args.admission_state.is_some()
+                || !args.admission_policy.is_empty(),
+        })
+        .and_then(|()| {
+            args.node_key
+                .as_deref()
+                .ok_or_else(|| "genesis v3 requires --node-key".to_string())
+        })
+        .and_then(|key| pinned::load(swarm.clone(), args.advertise.as_deref().unwrap(), key));
+        match started {
+            Ok(node) => pinned::install(node),
+            Err(e) => {
+                eprintln!("pinned swarm: {e}");
+                std::process::exit(2);
+            }
+        }
     }
     let admitted = if let Some(swarm) = swarm.as_ref().filter(|s| s.genesis.version == 2) {
         let configured = args
@@ -720,7 +748,7 @@ async fn main() {
             }),
         )
     } else {
-        if args.node_key.is_some()
+        if (args.node_key.is_some() && pinned_swarm.is_none())
             || args.node_certificate.is_some()
             || args.admission_state.is_some()
             || !args.admission_policy.is_empty()
@@ -1341,6 +1369,12 @@ fn app(state: AppState, push: Option<Router>) -> Router {
         .route("/v1/push/voucher", get(push::voucher))
         .route("/v1/gossip", axum::routing::post(gossip_exchange))
         .route("/v2/gossip", axum::routing::post(gossip_exchange_v2))
+        .route(
+            "/v3/pinned",
+            axum::routing::post(pinned::probe).layer(axum::extract::DefaultBodyLimit::max(
+                aih_swarm::admission::probe::MAX_REQUEST_BYTES,
+            )),
+        )
         .route(
             "/v3/node",
             axum::routing::post(public_node_probe).layer(axum::extract::DefaultBodyLimit::max(
@@ -2552,7 +2586,7 @@ fn swarm_response(mesh: &Mesh, mut response: Response<Body>) -> Response<Body> {
 
 /// Authenticate before expanding compressed peer input.
 fn gossip_auth(mesh: &Mesh, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if mesh.admission.is_some() {
+    if mesh.admission.is_some() || mesh.swarm.as_ref().is_some_and(|s| s.pinned()) {
         return Err(StatusCode::FORBIDDEN);
     }
     let presented = headers.get(CLUSTER_HEADER).and_then(|v| v.to_str().ok());
@@ -4678,6 +4712,7 @@ mod tests {
             bootstrap: vec!["http://127.0.0.1:9".into()],
             admission_roots: vec!["01".repeat(32)],
             release_roots: vec!["02".repeat(32)],
+            ..Default::default()
         })
         .unwrap();
         bytes.extend_from_slice(b" \n");

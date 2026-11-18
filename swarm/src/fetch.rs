@@ -194,6 +194,7 @@ mod tests {
             bootstrap: vec!["http://127.0.0.1:1".into()],
             admission_roots: vec!["01".repeat(32)],
             release_roots: vec!["02".repeat(32)],
+            ..Default::default()
         })
         .unwrap()
     }
