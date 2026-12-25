@@ -1273,7 +1273,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Idle<T> {
     }
 }
 
-/// Browser code is served by the dashboard and share site's static origins,
+/// Browser code is served by the allowlisted static origins,
 /// never by the relay (docs/remote-protocol.md §11.8). Only those exact
 /// origins may call the public discovery and encrypted request endpoints.
 const SPA_ORIGIN: &str = "https://web.aiherd.dev";
@@ -1291,6 +1291,7 @@ async fn cors(req: Request<Body>, next: axum::middleware::Next) -> Response<Body
                 SPA_ORIGIN,
                 "https://share.aiherd.dev",
                 "https://talk.aiherd.dev",
+                "https://expose.aiherd.dev",
             ]
             .contains(v)
         })
@@ -4981,7 +4982,11 @@ mod tests {
             allow("/v1/proxies", SPA_ORIGIN).await.as_deref(),
             Some(SPA_ORIGIN)
         );
-        for origin in ["https://share.aiherd.dev", "https://talk.aiherd.dev"] {
+        for origin in [
+            "https://share.aiherd.dev",
+            "https://talk.aiherd.dev",
+            "https://expose.aiherd.dev",
+        ] {
             for path in ["/v1/q/abc", "/v1/reg/abc", "/v1/proxies", "/v1/version"] {
                 assert_eq!(allow(path, origin).await.as_deref(), Some(origin));
             }
@@ -4991,6 +4996,10 @@ mod tests {
         }
         assert_eq!(
             allow("/v1/q/abc", "https://talk.aiherd.dev.evil.example").await,
+            None
+        );
+        assert_eq!(
+            allow("/v1/q/abc", "https://expose.aiherd.dev.evil.example").await,
             None
         );
         // A page that is not the SPA gets no answer it can read.
